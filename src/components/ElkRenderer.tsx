@@ -40,9 +40,11 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
   const lastGraphRef = useRef<string | null>(null);
 
   useEffect(() => {
+    let initTimeout: number | null = null;
+
     if (svgRef.current && graph) {
       // Create a simple hash to detect if graph structure changed
-      const graphKey = `${graph.width}-${graph.height}-${graph.children?.length}`;
+      const graphKey = `${graph.width}-${graph.height}-${graph.children?.length}-${graph.edges?.length}`;
       const graphChanged = lastGraphRef.current !== graphKey;
       lastGraphRef.current = graphKey;
 
@@ -54,7 +56,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
 
       if (!panZoomRef.current) {
         // Small delay to ensure SVG is fully rendered with new viewBox
-        setTimeout(() => {
+        initTimeout = window.setTimeout(() => {
           if (svgRef.current) {
             panZoomRef.current = svgPanZoom(svgRef.current, {
               zoomEnabled: true,
@@ -64,8 +66,8 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
               minZoom: 0.01,
               maxZoom: 100,
               mouseWheelZoomEnabled: true,
-              // Make mouse-wheel zoom coarser / faster
-              zoomScaleSensitivity: 2,
+              // Make mouse-wheel zoom even slower
+              zoomScaleSensitivity: 0.5,
               viewportSelector: '.svg-pan-zoom_viewport'
             });
           }
@@ -74,6 +76,9 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     }
 
     return () => {
+      if (initTimeout !== null) {
+        window.clearTimeout(initTimeout);
+      }
       // Cleanup on unmount
       if (panZoomRef.current) {
         panZoomRef.current.destroy();
@@ -258,6 +263,36 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     return groups;
   }, [graph]);
 
+  const portInfoById = useMemo(() => {
+    const map = new Map<string, { nodeName: string; portName: string }>();
+    graph?.children?.forEach(node => {
+      const nodeName = node.labels?.[0]?.text || node.id;
+      node.ports?.forEach(port => {
+        const portName = String(port.meta?.label || port.id);
+        map.set(port.id, { nodeName, portName });
+      });
+    });
+    return map;
+  }, [graph]);
+
+  const sourcePortIds = useMemo(() => {
+    const ids = new Set<string>();
+    graph?.edges?.forEach(edge => {
+      const id = edge.sources?.[0];
+      if (id) ids.add(id);
+    });
+    return ids;
+  }, [graph]);
+
+  const targetPortIds = useMemo(() => {
+    const ids = new Set<string>();
+    graph?.edges?.forEach(edge => {
+      const id = edge.targets?.[0];
+      if (id) ids.add(id);
+    });
+    return ids;
+  }, [graph]);
+
   // Calculate per-edge lateral offset so parallel edges between the same
   // node-pair are visually separated (each net type gets its own lane).
   // We group by SOURCE-NODE + TARGET-NODE (not port positions) because all
@@ -388,17 +423,74 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       anchor = "middle";
     }
 
+    const isSourcePort = sourcePortIds.has(port.id);
+    const isTargetPort = targetPortIds.has(port.id);
+    const portRole: 'output' | 'input' | 'unknown' =
+      isSourcePort && !isTargetPort ? 'output' :
+      isTargetPort && !isSourcePort ? 'input' :
+      isSourcePort ? 'output' :
+      isTargetPort ? 'input' :
+      'unknown';
+
+    const outsideDirection = side === 'WEST' ? 'left' : side === 'EAST' ? 'right' : side === 'NORTH' ? 'up' : 'down';
+    const inwardDirection = side === 'WEST' ? 'right' : side === 'EAST' ? 'left' : side === 'NORTH' ? 'down' : 'up';
+    const glyphDirection =
+      portRole === 'output' ? outsideDirection :
+      portRole === 'input' ? inwardDirection :
+      outsideDirection;
+
+    const midX = adjustedX + pw / 2;
+    const midY = adjustedY + ph / 2;
+    const inset = Math.max(2, Math.min(pw, ph) * 0.16);
+
+    let trianglePoints = '';
+    let barX1 = adjustedX;
+    let barY1 = adjustedY;
+    let barX2 = adjustedX;
+    let barY2 = adjustedY + ph;
+
+    if (glyphDirection === 'left') {
+      trianglePoints = `${adjustedX},${midY} ${adjustedX + pw - inset},${adjustedY} ${adjustedX + pw - inset},${adjustedY + ph}`;
+      barX1 = adjustedX + pw - 1;
+      barY1 = adjustedY + 1;
+      barX2 = adjustedX + pw - 1;
+      barY2 = adjustedY + ph - 1;
+    } else if (glyphDirection === 'right') {
+      trianglePoints = `${adjustedX + pw},${midY} ${adjustedX + inset},${adjustedY} ${adjustedX + inset},${adjustedY + ph}`;
+      barX1 = adjustedX + 1;
+      barY1 = adjustedY + 1;
+      barX2 = adjustedX + 1;
+      barY2 = adjustedY + ph - 1;
+    } else if (glyphDirection === 'up') {
+      trianglePoints = `${midX},${adjustedY} ${adjustedX},${adjustedY + ph - inset} ${adjustedX + pw},${adjustedY + ph - inset}`;
+      barX1 = adjustedX + 1;
+      barY1 = adjustedY + ph - 1;
+      barX2 = adjustedX + pw - 1;
+      barY2 = adjustedY + ph - 1;
+    } else {
+      trianglePoints = `${midX},${adjustedY + ph} ${adjustedX},${adjustedY + inset} ${adjustedX + pw},${adjustedY + inset}`;
+      barX1 = adjustedX + 1;
+      barY1 = adjustedY + 1;
+      barX2 = adjustedX + pw - 1;
+      barY2 = adjustedY + 1;
+    }
+
     return (
       <g key={port.id}>
-        <rect
-          x={adjustedX}
-          y={adjustedY}
-          width={pw}
-          height={ph}
+        <polygon
+          points={trianglePoints}
           fill={color}
-          stroke="#ffffff"
-          strokeWidth="2"
-          rx="2"
+          stroke="#0f172a"
+          strokeWidth="1.4"
+        />
+        <line
+          x1={barX1}
+          y1={barY1}
+          x2={barX2}
+          y2={barY2}
+          stroke="#0f172a"
+          strokeWidth="1.4"
+          strokeLinecap="round"
         />
         <text
           x={tx}
@@ -529,6 +621,18 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     const getAnchor = (p: { x: number; y: number; side: string; w: number; h: number }) => {
       return { x: p.x, y: p.y, side: p.side };
     };
+
+    const sourcePortId = edge.sources?.[0] || '';
+    const targetPortId = edge.targets?.[0] || '';
+    const sourceInfo = portInfoById.get(sourcePortId);
+    const targetInfo = portInfoById.get(targetPortId);
+    const sourceLabel = sourceInfo ? `${sourceInfo.nodeName}.${sourceInfo.portName}` : sourcePortId;
+    const targetLabel = targetInfo ? `${targetInfo.nodeName}.${targetInfo.portName}` : targetPortId;
+    const sourceEndpoint = String(edge.meta?.['connection.start'] || sourceLabel);
+    const edgeType = String(edge.meta?.['edge.type'] || edge.labels?.[0]?.text || 'Unknown');
+    const rawNetName = String(edge.meta?.['connection.name'] || edge.meta?.['connection.id'] || '');
+    const netName = rawNetName && rawNetName !== 'undefined' ? rawNetName : `${sourceEndpoint} -> ${targetLabel}`;
+    const tooltipText = `Net: ${netName}\nType: ${edgeType}\nSource: ${sourceEndpoint}`;
     
     // Check if this source has multiple distinct targets (fan-out)
     const siblingEdges = edgesBySource.get(edge.sources[0]) || [];
@@ -665,9 +769,12 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
         .join(' ');
 
       const isSelected = selectedEdgeId === edge.id;
+      const flowDash = edge.isVector ? '16 10' : '10 8';
+      const flowDuration = edge.isVector ? '0.9s' : '1.25s';
 
       return (
         <g key={edge.id}>
+          <title>{tooltipText}</title>
           <defs>
             <marker id={markerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
               <path d="M0,0 L14,7 L0,14 Z" fill={edgeColor} />
@@ -684,6 +791,18 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
             markerEnd={`url(#${markerId})`}
             strokeLinejoin="round"
             opacity={isSelected ? 1 : 0.55}
+          />
+          <path
+            d={sectionPath}
+            fill="none"
+            stroke="#ffffff"
+            strokeWidth={edge.isVector ? "1.8" : "1.4"}
+            strokeDasharray={flowDash}
+            strokeLinecap="round"
+            opacity={isSelected ? 0.95 : 0.75}
+            className="net-flow-path"
+            style={{ animationDuration: flowDuration }}
+            pointerEvents="none"
           />
           <path
             d={sectionPath}
@@ -729,9 +848,12 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     const { path, junctions } = createSchematicPath(sourceAnchor, targetAnchor);
     
     const isSelected = selectedEdgeId === edge.id;
+    const flowDash = edge.isVector ? '16 10' : '10 8';
+    const flowDuration = edge.isVector ? '0.9s' : '1.25s';
 
     return (
       <g key={edge.id}>
+        <title>{tooltipText}</title>
         <defs>
           <marker id={markerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
             <path d="M0,0 L14,7 L0,14 Z" fill={edgeColor} />
@@ -749,6 +871,18 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           markerEnd={`url(#${markerId})`}
           strokeLinejoin="round"
           opacity={isSelected ? 1 : 0.55}
+        />
+        <path
+          d={path}
+          fill="none"
+          stroke="#ffffff"
+          strokeWidth={edge.isVector ? "1.8" : "1.4"}
+          strokeDasharray={flowDash}
+          strokeLinecap="round"
+          opacity={isSelected ? 0.95 : 0.75}
+          className="net-flow-path"
+          style={{ animationDuration: flowDuration }}
+          pointerEvents="none"
         />
         {/* Hit area for selection */}
         <path
@@ -810,10 +944,23 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       onMouseLeave={handleMouseUp}
       onClick={handleSvgClick}
     >
+      <style>
+        {`
+          @keyframes netFlow {
+            from { stroke-dashoffset: 24; }
+            to { stroke-dashoffset: 0; }
+          }
+          .net-flow-path {
+            animation-name: netFlow;
+            animation-timing-function: linear;
+            animation-iteration-count: infinite;
+          }
+        `}
+      </style>
       <g className="svg-pan-zoom_viewport" ref={viewportRef}>
         <g transform={`translate(${padding}, ${padding})`}>
-          {graph.children?.map(renderNode)}
           {graph.edges?.map(renderEdge)}
+          {graph.children?.map(renderNode)}
         </g>
       </g>
     </svg>

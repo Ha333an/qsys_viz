@@ -8,6 +8,245 @@ import ElkRenderer from './components/ElkRenderer';
 declare const ELK: any;
 
 type PortSide = 'NORTH' | 'SOUTH' | 'EAST' | 'WEST' | 'AUTO';
+type LayoutContext = {
+  options: LayoutOptions;
+  visibleKinds: Record<string, boolean>;
+  showParameters: boolean;
+  hiddenNodeIds: Set<string>;
+  portOverrides: Record<string, PortSide>;
+};
+type PersistedViewState = {
+  sidebarVisible?: boolean;
+};
+
+const cloneGraph = (graph: ElkNode): ElkNode => JSON.parse(JSON.stringify(graph));
+
+const buildLayoutGraph = (
+  graph: ElkNode,
+  opt: LayoutOptions,
+  visibility: Record<string, boolean>,
+  showParams: boolean,
+  hiddenIds: Set<string>,
+  overrides: Record<string, PortSide>
+): ElkNode => {
+  const g = cloneGraph(graph);
+  const isRadial = opt.algorithm === 'radial';
+  const effectiveRouting = isRadial && opt.routing === 'ORTHOGONAL' ? 'POLYLINE' : opt.routing;
+  const largestNodeDimension = (g.children ?? []).reduce((max, node) => {
+    const w = typeof node.width === 'number' ? node.width : 0;
+    const h = typeof node.height === 'number' ? node.height : 0;
+    return Math.max(max, w, h);
+  }, 0);
+  const radialRadius = Math.max(240, Math.round(largestNodeDimension * 0.9));
+
+  if (g.children) {
+    g.children = g.children.filter(node => !hiddenIds.has(node.id));
+  }
+
+  if (g.edges) {
+    g.edges = g.edges.filter(edge => {
+      const edgeType = String(edge.meta?.['edge.type'] || edge.labels?.[0]?.text || 'unknown');
+      const isKindVisible = visibility[edgeType] ?? true;
+      if (!isKindVisible) return false;
+      const sourceNodeId = edge.sources[0].split('.')[0];
+      const targetNodeId = edge.targets[0].split('.')[0];
+      return !hiddenIds.has(sourceNodeId) && !hiddenIds.has(targetNodeId);
+    });
+  }
+
+  const activePortIds = new Set<string>();
+  g.edges?.forEach(edge => {
+    edge.sources.forEach(s => activePortIds.add(s));
+    edge.targets.forEach(t => activePortIds.add(t));
+  });
+
+  g.children?.forEach(node => {
+    if (!node.ports) return;
+
+    if (activePortIds.size > 0) {
+      node.ports = node.ports.filter(port => activePortIds.has(port.id));
+    }
+
+    let hasAnyAutoPort = false;
+    node.ports.forEach(port => {
+      const override = overrides[port.id];
+      if (override === 'AUTO') {
+        hasAnyAutoPort = true;
+        if (port.properties) {
+          delete port.properties['org.eclipse.elk.port.side'];
+        }
+      } else if (override) {
+        if (!port.properties) port.properties = {};
+        port.properties['org.eclipse.elk.port.side'] = override;
+      }
+    });
+
+    if (!node.properties) node.properties = {};
+    node.properties['org.eclipse.elk.portConstraints'] = hasAnyAutoPort ? 'FREE' : 'FIXED_SIDE';
+
+    const portCount = node.ports.length;
+    if (showParams && node.meta?.parameters) {
+      const paramCount = Math.min(15, node.meta.parameters.length);
+      node.height = Math.max(210, portCount * 45 + paramCount * 21 + 90);
+      node.width = 450;
+    } else {
+      node.height = Math.max(150, portCount * 45 + 75);
+      node.width = 360;
+    }
+  });
+
+  const applyOptions = (node: ElkNode) => {
+    if (!node.properties) node.properties = {};
+    node.properties['org.eclipse.elk.algorithm'] = opt.algorithm;
+    node.properties['org.eclipse.elk.direction'] = opt.direction;
+    node.properties['org.eclipse.elk.edgeRouting'] = effectiveRouting;
+    node.properties['org.eclipse.elk.spacing.nodeNode'] = '260';
+    node.properties['org.eclipse.elk.spacing.nodeNodeBetweenLayers'] = '260';
+    node.properties['org.eclipse.elk.spacing.edgeEdge'] = '48';
+    node.properties['org.eclipse.elk.spacing.edgeNode'] = '100';
+    node.properties['org.eclipse.elk.separateConnectedComponents'] = 'true';
+    node.properties['org.eclipse.elk.componentSpacing'] = '260';
+
+    if (isRadial) {
+      node.properties['org.eclipse.elk.spacing.nodeNode'] = '140';
+      node.properties['org.eclipse.elk.spacing.nodeNodeBetweenLayers'] = '140';
+      node.properties['org.eclipse.elk.spacing.edgeNode'] = '60';
+      node.properties['org.eclipse.elk.radial.centerOnRoot'] = 'true';
+      node.properties['org.eclipse.elk.radial.compactor'] = 'RADIAL_COMPACTION';
+      node.properties['org.eclipse.elk.radial.compactionStepSize'] = '2';
+      node.properties['org.eclipse.elk.radial.wedgeCriteria'] = 'NODE_SIZE';
+      node.properties['org.eclipse.elk.radial.rotate'] = 'true';
+      node.properties['org.eclipse.elk.radial.radius'] = String(radialRadius);
+    }
+
+    if (opt.algorithm === 'layered') {
+      node.properties['org.eclipse.elk.layered.spacing.nodeNodeBetweenLayers'] = '260';
+      node.properties['org.eclipse.elk.layered.spacing.nodeNode'] = '260';
+      node.properties['org.eclipse.elk.layered.unnecessaryBendpoints'] = 'false';
+      node.properties['org.eclipse.elk.layered.crossingMinimization.strategy'] = 'LAYER_SWEEP';
+      node.properties['org.eclipse.elk.layered.layering.strategy'] = 'NETWORK_SIMPLEX';
+      node.properties['org.eclipse.elk.layered.nodePlacement.strategy'] = 'BRANDES_KOEPF';
+      node.properties['org.eclipse.elk.layered.nodePlacement.bk.fixedAlignment'] = 'BALANCED';
+      node.properties['org.eclipse.elk.layered.orthogonal'] = opt.routing === 'ORTHOGONAL' ? 'true' : 'false';
+      node.properties['org.eclipse.elk.layered.edgeRouting.slopeUpperBoundAngle'] = '45.0';
+      node.properties['org.eclipse.elk.layered.wrapping.multiEdge.improveCuts'] = 'true';
+    }
+    node.children?.forEach(applyOptions);
+  };
+
+  applyOptions(g);
+  return g;
+};
+
+const applyQuartusVerticalLayout = (graph: ElkNode): ElkNode => {
+  const nodes = graph.children ?? [];
+  const edges = graph.edges ?? [];
+  if (nodes.length === 0) return graph;
+
+  const trackBySource = new Map<string, number>();
+  const sourcePorts = Array.from(new Set(edges.map(edge => edge.sources?.[0]).filter((id): id is string => Boolean(id)))).sort((a, b) => a.localeCompare(b));
+  sourcePorts.forEach((sourcePortId, index) => trackBySource.set(sourcePortId, index));
+
+  const minTrackCount = 6;
+  const trackSpacing = 22;
+  const trackOffset = 72;
+  const leftPadding = 34;
+  const maxTrackIndex = Math.max(minTrackCount - 1, sourcePorts.length - 1);
+  const nodeX = leftPadding + trackOffset + (maxTrackIndex + 2) * trackSpacing;
+  const rowGap = 20;
+  const topPadding = 30;
+
+  let yCursor = topPadding;
+  nodes.forEach(node => {
+    node.x = nodeX;
+    node.y = yCursor;
+    const nodeHeight = node.height || 150;
+    const ports = node.ports || [];
+
+    const centerTop = 68;
+    const centerBottom = Math.max(centerTop, nodeHeight - 20);
+    const step = ports.length > 1 ? (centerBottom - centerTop) / (ports.length - 1) : 0;
+
+    ports.forEach((port, index) => {
+      const ph = port.height || 22;
+      const centerY = ports.length <= 1 ? (centerTop + centerBottom) / 2 : centerTop + index * step;
+      if (!port.properties) port.properties = {};
+      port.properties['org.eclipse.elk.port.side'] = 'WEST';
+      port.x = 0;
+      port.y = Math.max(0, Math.round(centerY - ph / 2));
+    });
+
+    yCursor += nodeHeight + rowGap;
+  });
+
+  const nodeById = new Map<string, ElkNode>();
+  const portNodeByPortId = new Map<string, ElkNode>();
+  const portById = new Map<string, any>();
+  nodes.forEach(node => {
+    nodeById.set(node.id, node);
+    node.ports?.forEach(port => {
+      portNodeByPortId.set(port.id, node);
+      portById.set(port.id, port);
+    });
+  });
+
+  const pushUniquePoint = (points: Array<{ x: number; y: number }>, point: { x: number; y: number }) => {
+    const last = points[points.length - 1];
+    if (!last || last.x !== point.x || last.y !== point.y) {
+      points.push(point);
+    }
+  };
+
+  edges.forEach((edge, index) => {
+    const sourcePortId = edge.sources?.[0];
+    const targetPortId = edge.targets?.[0];
+    if (!sourcePortId || !targetPortId) {
+      edge.sections = undefined;
+      return;
+    }
+
+    const sourceNode = portNodeByPortId.get(sourcePortId);
+    const targetNode = portNodeByPortId.get(targetPortId);
+    const sourcePort = portById.get(sourcePortId);
+    const targetPort = portById.get(targetPortId);
+    if (!sourceNode || !targetNode || !sourcePort || !targetPort) {
+      edge.sections = undefined;
+      return;
+    }
+
+    const sourceX = (sourceNode.x || 0) + (sourcePort.x || 0) + (sourcePort.width || 22) / 2;
+    const sourceY = (sourceNode.y || 0) + (sourcePort.y || 0) + (sourcePort.height || 22) / 2;
+    const targetX = (targetNode.x || 0) + (targetPort.x || 0) + (targetPort.width || 22) / 2;
+    const targetY = (targetNode.y || 0) + (targetPort.y || 0) + (targetPort.height || 22) / 2;
+
+    const trackIndex = trackBySource.get(sourcePortId) ?? index;
+    const trackX = leftPadding + trackOffset + trackIndex * trackSpacing;
+
+    const bendPoints: Array<{ x: number; y: number }> = [];
+    pushUniquePoint(bendPoints, { x: trackX, y: sourceY });
+    pushUniquePoint(bendPoints, { x: trackX, y: targetY });
+
+    edge.sections = [{
+      id: `${edge.id}_section_0`,
+      startPoint: { x: sourceX, y: sourceY },
+      bendPoints,
+      endPoint: { x: targetX, y: targetY },
+    }];
+  });
+
+  const maxRight = nodes.reduce((max, node) => Math.max(max, (node.x || 0) + (node.width || 360)), 0);
+  graph.width = Math.max(maxRight + 100, nodeX + 520);
+  graph.height = Math.max(yCursor + 20, 240);
+  return graph;
+};
+
+const escapeXml = (value: string): string =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/'/g, '&apos;');
 
 const App: React.FC = () => {
   const isDefaultKindVisible = useCallback((kind: string) => {
@@ -33,6 +272,7 @@ const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [showParameters, setShowParameters] = useState(false);
   const [hiddenNodeIds, setHiddenNodeIds] = useState<Set<string>>(new Set());
+  const [hideUnconnected, setHideUnconnected] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [isVsCode, setIsVsCode] = useState(false);
@@ -46,18 +286,40 @@ const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [options, setOptions] = useState<LayoutOptions>({
-    algorithm: 'layered',
-    direction: 'RIGHT',
-    routing: 'ORTHOGONAL'
+    algorithm: 'vertical_custom',
+    direction: 'DOWN',
+    routing: 'POLYLINE'
   });
 
   const [visibleKinds, setVisibleKinds] = useState<Record<string, boolean>>({});
 
   const elk = useMemo(() => new ELK(), []);
+  const latestContextRef = useRef<LayoutContext>({
+    options: { algorithm: 'vertical_custom', direction: 'DOWN', routing: 'POLYLINE' },
+    visibleKinds: {},
+    showParameters: false,
+    hiddenNodeIds: new Set<string>(),
+    portOverrides: {},
+  });
+  const layoutRequestIdRef = useRef(0);
   const vscodeApi = useMemo(() => {
     const api = (window as any).acquireVsCodeApi;
     return typeof api === 'function' ? api() : null;
   }, []);
+
+  useEffect(() => {
+    if (!vscodeApi) return;
+    const state = (vscodeApi.getState?.() as PersistedViewState | undefined) ?? {};
+    if (typeof state.sidebarVisible === 'boolean') {
+      setSidebarVisible(state.sidebarVisible);
+    }
+  }, [vscodeApi]);
+
+  useEffect(() => {
+    if (!vscodeApi) return;
+    const current = (vscodeApi.getState?.() as PersistedViewState | undefined) ?? {};
+    vscodeApi.setState?.({ ...current, sidebarVisible });
+  }, [vscodeApi, sidebarVisible]);
 
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
@@ -78,6 +340,16 @@ const App: React.FC = () => {
     };
   }, [isResizingSidebar]);
 
+  useEffect(() => {
+    latestContextRef.current = {
+      options,
+      visibleKinds,
+      showParameters,
+      hiddenNodeIds,
+      portOverrides,
+    };
+  }, [options, visibleKinds, showParameters, hiddenNodeIds, portOverrides]);
+
   const runLayout = useCallback(async (
     graph: ElkNode,
     opt: LayoutOptions,
@@ -86,106 +358,24 @@ const App: React.FC = () => {
     hiddenIds: Set<string>,
     overrides: Record<string, PortSide>
   ) => {
+    const requestId = ++layoutRequestIdRef.current;
     setLoading(true);
     setError(null);
     try {
-      const g: ElkNode = JSON.parse(JSON.stringify(graph));
-
-      if (g.children) {
-        g.children = g.children.filter(node => !hiddenIds.has(node.id));
-      }
-
-      if (g.edges) {
-        g.edges = g.edges.filter(edge => {
-          const edgeType = String(edge.meta?.['edge.type'] || edge.labels?.[0]?.text || 'unknown');
-          const isKindVisible = visibility[edgeType] ?? true;
-          if (!isKindVisible) return false;
-          const sourceNodeId = edge.sources[0].split('.')[0];
-          const targetNodeId = edge.targets[0].split('.')[0];
-          return !hiddenIds.has(sourceNodeId) && !hiddenIds.has(targetNodeId);
-        });
-      }
-
-      const activePortIds = new Set<string>();
-      g.edges?.forEach(edge => {
-        edge.sources.forEach(s => activePortIds.add(s));
-        edge.targets.forEach(t => activePortIds.add(t));
-      });
-
-      if (g.children) {
-        g.children.forEach(node => {
-          if (node.ports) {
-            if (activePortIds.size > 0) {
-              node.ports = node.ports.filter(port => activePortIds.has(port.id));
-            }
-            let hasAnyAutoPort = false;
-            node.ports.forEach(port => {
-              const override = overrides[port.id];
-              if (override === 'AUTO') {
-                hasAnyAutoPort = true;
-                if (port.properties) {
-                  delete port.properties['org.eclipse.elk.port.side'];
-                }
-              } else if (override) {
-                if (!port.properties) port.properties = {};
-                port.properties['org.eclipse.elk.port.side'] = override;
-              }
-            });
-
-            if (!node.properties) node.properties = {};
-            node.properties['org.eclipse.elk.portConstraints'] = hasAnyAutoPort ? 'FREE' : 'FIXED_SIDE';
-
-            const portCount = node.ports.length;
-            if (showParams && node.meta?.parameters) {
-              const paramCount = Math.min(15, node.meta.parameters.length);
-              node.height = Math.max(210, portCount * 45 + paramCount * 21 + 90);
-              node.width = 450;
-            } else {
-              node.height = Math.max(150, portCount * 45 + 75);
-              node.width = 360;
-            }
-          }
-        });
-      }
-
-      const applyOptions = (node: ElkNode) => {
-        if (!node.properties) node.properties = {};
-        node.properties['org.eclipse.elk.algorithm'] = opt.algorithm;
-        node.properties['org.eclipse.elk.direction'] = opt.direction;
-        node.properties['org.eclipse.elk.edgeRouting'] = opt.routing;
-        node.properties['org.eclipse.elk.spacing.nodeNode'] = '260';
-        node.properties['org.eclipse.elk.spacing.nodeNodeBetweenLayers'] = '260';
-        node.properties['org.eclipse.elk.spacing.edgeEdge'] = '48';
-        node.properties['org.eclipse.elk.spacing.edgeNode'] = '100';
-        node.properties['org.eclipse.elk.separateConnectedComponents'] = 'true';
-        node.properties['org.eclipse.elk.componentSpacing'] = '260';
-
-        if (opt.algorithm === 'layered') {
-          node.properties['org.eclipse.elk.layered.spacing.nodeNodeBetweenLayers'] = '260';
-          node.properties['org.eclipse.elk.layered.spacing.nodeNode'] = '260';
-          // false = remove redundant bend-points so wires stay clean
-          node.properties['org.eclipse.elk.layered.unnecessaryBendpoints'] = 'false';
-          node.properties['org.eclipse.elk.layered.crossingMinimization.strategy'] = 'LAYER_SWEEP';
-          node.properties['org.eclipse.elk.layered.layering.strategy'] = 'NETWORK_SIMPLEX';
-          node.properties['org.eclipse.elk.layered.nodePlacement.strategy'] = 'BRANDES_KOEPF';
-          node.properties['org.eclipse.elk.layered.nodePlacement.bk.fixedAlignment'] = 'BALANCED';
-          node.properties['org.eclipse.elk.layered.orthogonal'] = opt.routing === 'ORTHOGONAL' ? 'true' : 'false';
-          // Give edges more breathing room between nodes so orthogonal segments
-          // can be routed cleanly without passing through node rectangles
-          node.properties['org.eclipse.elk.layered.edgeRouting.slopeUpperBoundAngle'] = '45.0';
-          node.properties['org.eclipse.elk.layered.wrapping.multiEdge.improveCuts'] = 'true';
-        }
-        node.children?.forEach(applyOptions);
-      };
-
-      applyOptions(g);
-      const result = await elk.layout(g);
+      const g = buildLayoutGraph(graph, opt, visibility, showParams, hiddenIds, overrides);
+      const result = opt.algorithm === 'vertical_custom'
+        ? applyQuartusVerticalLayout(g)
+        : await elk.layout(g);
+      if (requestId !== layoutRequestIdRef.current) return;
       setLayoutedGraph(result);
     } catch (err: any) {
+      if (requestId !== layoutRequestIdRef.current) return;
       console.error(err);
       setError("Layout failed: " + err.message);
     } finally {
-      setLoading(false);
+      if (requestId === layoutRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [elk]);
 
@@ -210,13 +400,19 @@ const App: React.FC = () => {
         }
         try {
           const graph = convertQsysToElk(message.text);
-          const nextVisibility = buildVisibilityMap(graph, visibleKinds);
+          const {
+            options: currentOptions,
+            visibleKinds: currentVisibleKinds,
+            showParameters: currentShowParameters,
+          } = latestContextRef.current;
+          const nextVisibility = buildVisibilityMap(graph, currentVisibleKinds);
           setOriginalGraph(graph);
           setVisibleKinds(nextVisibility);
           setHiddenNodeIds(new Set());
           setPortOverrides({});
-          runLayout(graph, options, nextVisibility, showParameters, new Set(), {});
+          runLayout(graph, currentOptions, nextVisibility, currentShowParameters, new Set(), {});
         } catch (err: any) {
+          setLayoutedGraph(null);
           setError("Failed to parse VS Code document: " + err.message);
         }
       }
@@ -224,7 +420,42 @@ const App: React.FC = () => {
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [options, visibleKinds, showParameters, runLayout, buildVisibilityMap]);
+  }, [runLayout, buildVisibilityMap]);
+
+  // Hide unconnected modules when toggled.
+  useEffect(() => {
+    if (!originalGraph) return;
+
+    if (!hideUnconnected) {
+      const empty = new Set<string>();
+      setHiddenNodeIds(empty);
+      runLayout(originalGraph, options, visibleKinds, showParameters, empty, portOverrides);
+      return;
+    }
+
+    const visibleEdges = (originalGraph.edges ?? []).filter(edge => {
+      const edgeType = String(edge.meta?.['edge.type'] || edge.labels?.[0]?.text || 'unknown');
+      return visibleKinds[edgeType] ?? true;
+    });
+
+    const connected = new Set<string>();
+    visibleEdges.forEach(edge => {
+      const sourceNodeId = edge.sources[0]?.split('.')[0] || '';
+      const targetNodeId = edge.targets[0]?.split('.')[0] || '';
+      const isExternalEdge = sourceNodeId.startsWith('__external_') || targetNodeId.startsWith('__external_');
+      if (isExternalEdge) return;
+      if (sourceNodeId) connected.add(sourceNodeId);
+      if (targetNodeId) connected.add(targetNodeId);
+    });
+
+    const toHide = new Set<string>();
+    originalGraph.children?.forEach(node => {
+      if (!connected.has(node.id)) toHide.add(node.id);
+    });
+
+    setHiddenNodeIds(toHide);
+    runLayout(originalGraph, options, visibleKinds, showParameters, toHide, portOverrides);
+  }, [hideUnconnected, originalGraph, options, visibleKinds, showParameters, portOverrides, runLayout]);
 
     const processFile = (file: File) => {
       const reader = new FileReader();
@@ -248,7 +479,8 @@ const App: React.FC = () => {
           setPortOverrides({});
           runLayout(graph, options, nextVisibility, showParameters, new Set(), {});
         } catch (err: any) {
-          alert("Error parsing file: " + err.message);
+          setLayoutedGraph(null);
+          setError("Error parsing file: " + err.message);
         }
       };
       reader.readAsText(file);
@@ -306,8 +538,10 @@ const App: React.FC = () => {
       const y = (node.y || 0) + 100;
       const w = node.width || 360;
       const h = node.height || 150;
+      const nodeId = escapeXml(node.id);
+      const safeLabel = escapeXml(String(label));
       xml += `
-        <mxCell id="${node.id}" value="${label}" style="rounded=1;whiteSpace=wrap;html=1;fontStyle=1;fontSize=18;strokeWidth=2;fillColor=#ffffff;strokeColor=#94a3b8;verticalAlign=top;spacingTop=12;" vertex="1" parent="1">
+        <mxCell id="${nodeId}" value="${safeLabel}" style="rounded=1;whiteSpace=wrap;html=1;fontStyle=1;fontSize=18;strokeWidth=2;fillColor=#ffffff;strokeColor=#94a3b8;verticalAlign=top;spacingTop=12;" vertex="1" parent="1">
           <mxGeometry x="${x}" y="${y}" width="${w}" height="${h}" as="geometry" />
         </mxCell>`;
 
@@ -319,25 +553,27 @@ const App: React.FC = () => {
         const pLabel = port.meta?.label || '';
         const color = port.meta?.['interface.color'] || '#94a3b8';
         const side = port.properties?.['org.eclipse.elk.port.side'] || 'WEST';
+        const portId = escapeXml(port.id);
+        const safePortLabel = escapeXml(String(pLabel));
         
         let labelAlign = 'left';
         if (side === 'EAST') labelAlign = 'right';
 
         xml += `
-        <mxCell id="${port.id}" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=${color};strokeColor=#1e293b;" vertex="1" parent="${node.id}">
+        <mxCell id="${portId}" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=${color};strokeColor=#1e293b;" vertex="1" parent="${nodeId}">
           <mxGeometry x="${px}" y="${py}" width="${pw}" height="${ph}" as="geometry" />
         </mxCell>`;
 
         xml += `
-        <mxCell id="label_${port.id}" value="${pLabel}" style="text;html=1;strokeColor=none;fillColor=none;align=${labelAlign};verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#000000;fontStyle=1;" vertex="1" parent="${node.id}">
+        <mxCell id="label_${portId}" value="${safePortLabel}" style="text;html=1;strokeColor=none;fillColor=none;align=${labelAlign};verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#000000;fontStyle=1;" vertex="1" parent="${nodeId}">
           <mxGeometry x="${px + (side === 'WEST' ? 30 : -210)}" y="${py}" width="180" height="${ph}" as="geometry" />
         </mxCell>`;
       });
     });
 
     layoutedGraph.edges?.forEach((edge, i) => {
-      const sourceId = edge.sources[0];
-      const targetId = edge.targets[0];
+      const sourceId = escapeXml(edge.sources[0]);
+      const targetId = escapeXml(edge.targets[0]);
       const color = edge.meta?.['edge.color'] || '#475569';
       const strokeWidth = edge.isVector ? 5 : 2.5;
       xml += `
@@ -364,7 +600,13 @@ const App: React.FC = () => {
   };
 
   const updateOptions = (updates: Partial<LayoutOptions>) => {
-    const newOptions = { ...options, ...updates };
+    let newOptions = { ...options, ...updates };
+    if (updates.algorithm === 'vertical_custom') {
+      newOptions = { ...newOptions, direction: 'DOWN', routing: 'POLYLINE' };
+    }
+    if (updates.algorithm === 'radial' && updates.routing === undefined && newOptions.routing === 'ORTHOGONAL') {
+      newOptions = { ...newOptions, routing: 'POLYLINE' };
+    }
     setOptions(newOptions);
     if (originalGraph) runLayout(originalGraph, newOptions, visibleKinds, showParameters, hiddenNodeIds, portOverrides);
   };
@@ -497,6 +739,25 @@ const App: React.FC = () => {
     return () => window.clearTimeout(timeoutId);
   }, [selectedNodeId, selectedEdgeId]);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key.toLowerCase() !== 's') return;
+
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) {
+        return;
+      }
+
+      event.preventDefault();
+      setSidebarVisible(prev => !prev);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const resolvePortLabel = useCallback((portId: string) => {
     const nodeId = portId.split('.')[0];
     const node = layoutedGraph?.children?.find(n => n.id === nodeId);
@@ -549,9 +810,16 @@ const App: React.FC = () => {
     </section>
   );
 
+  const hasAddressMap = addressMapVisible && !loading;
+
   return (
     <div onDragOver={handleDragOver} onDrop={handleDrop} className="flex flex-col h-screen overflow-hidden bg-slate-100 font-sans">
       <header className="no-print bg-white border-b border-slate-200 px-4 py-2 flex items-center justify-end shadow-sm z-10">
+        {error && (
+          <div className="mr-auto max-w-[50rem] rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm font-bold text-red-700">
+            {error}
+          </div>
+        )}
 
         <div className="flex items-center gap-2">
           {!isVsCode && (
@@ -587,6 +855,7 @@ const App: React.FC = () => {
                 <label className="text-sm font-bold text-slate-500 mb-1.5 block">Algorithm</label>
                 <select value={options.algorithm} onChange={(e) => updateOptions({ algorithm: e.target.value as LayoutAlgorithm })} className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500">
                   <option value="layered">Layered (Standard)</option>
+                  <option value="vertical_custom">Vertical (Quartus-Like)</option>
                   <option value="mrtree">Mr. Tree</option>
                   <option value="force">Force Directed</option>
                   <option value="radial">Radial</option>
@@ -620,6 +889,15 @@ const App: React.FC = () => {
                   className="w-5 h-5 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500"
                 />
                 <span className="text-sm font-black text-slate-700 uppercase tracking-tight">Show Parameters</span>
+              </label>
+              <label className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-50 cursor-pointer border border-transparent hover:border-slate-100 transition-all">
+                <input
+                  type="checkbox"
+                  checked={hideUnconnected}
+                  onChange={() => setHideUnconnected(v => !v)}
+                  className="w-5 h-5 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500"
+                />
+                <span className="text-sm font-black text-slate-700 uppercase tracking-tight">Hide Unconnected Modules</span>
               </label>
             </div>
           </section>
@@ -813,7 +1091,7 @@ const App: React.FC = () => {
             </aside>
           )}
 
-          {addressMapVisible && (
+          {hasAddressMap && (
             <section className="no-print absolute inset-0 z-40 bg-white overflow-hidden p-2">
               <div className="h-[calc(100vh-1rem)] max-w-[100%] mx-auto">
                 <div className="h-full w-full overflow-auto">
@@ -823,19 +1101,8 @@ const App: React.FC = () => {
             </section>
           )}
 
-          {loading && (
-            <aside className="bg-white border-l border-slate-200 flex flex-col shadow-xl z-20 animate-in slide-in-from-right duration-300 relative" style={{ width: sidebarWidth }}>
-              <div
-                className="absolute left-0 top-0 h-full w-0.5 cursor-col-resize bg-slate-300 hover:bg-slate-400"
-                onMouseDown={() => setIsResizingSidebar(true)}
-              />
-              <div className="p-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-                <h3 className="text-base font-black text-slate-800">Address Map</h3>
-                <button onClick={() => setAddressMapVisible(false)} className="p-1.5 hover:bg-slate-200 rounded-md text-slate-400">✕</button>
-              </div>
-              <div className="flex-1 overflow-y-auto p-3">{renderAddressMapSection()}</div>
-            </aside>
-          )}
+
+
 
           {loading && (
              <div className="absolute inset-0 bg-white/60 backdrop-blur-[2px] flex items-center justify-center z-30">

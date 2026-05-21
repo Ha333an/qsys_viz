@@ -237,6 +237,8 @@ export function convertQsysToElk(xmlString: string): ElkNode {
         meta: {
           'edge.color': color,
           'edge.type': resolvedType,
+          'connection.id': `edge_${index}`,
+          'connection.name': conn.getAttribute('name'),
           'connection.kind': qsysKind,
           'connection.start': startStr,
           'connection.end': endStr,

@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.0] - 2026-05-21
+
+### Added
+- New `Vertical (Quartus-Like)` custom layout mode for dense connection-centric inspection.
+- Net hover tooltip with `Net`, `Type`, and `Source`.
+- Directional port glyphs (triangle with bar) to indicate input/output direction.
+- Animated flow overlay on nets to make direction easier to read.
+- Sidebar visibility keyboard shortcut (`S`) and persisted sidebar state in VS Code webview.
+
+### Changed
+- `Vertical (Quartus-Like)` is now the default layout for new sessions.
+- Radial layout tuning for better spacing and routing defaults.
+- `Hide Unconnected Modules` now evaluates only currently visible net types.
+
+### Fixed
+- Fixed `Hide Unconnected Modules` behavior where modules connected only through synthetic external helper edges were not being hidden as expected.
+- Fixed React hook ordering crash (`Minified React error #310`) in the edge/port rendering path.
+- Improved Draw.io export stability by escaping XML-sensitive labels and ids.
+
 ## [1.1.0] - 2026-03-23
 
 ### Added
