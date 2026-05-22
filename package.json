@@ -34,8 +34,8 @@
     "bundle": "esbuild src/index.tsx --bundle --outfile=dist/bundle.js --format=esm --minify --external:vscode --external:elkjs --external:svg-pan-zoom --external:jszip",
     "watch": "tsc -watch -p ./",
     "package": "vsce package",
-    "start": "npm run bundle && serve -l 3000",
-    "dev": "npm run bundle && serve -l 3000 --no-clipboard"
+    "start": "npm run bundle && serve -l 43000",
+    "dev": "npm run bundle && serve -l 43000 --no-clipboard"
   },
   "contributes": {
     "customEditors": [

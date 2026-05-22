@@ -7,19 +7,19 @@ interface ElkRendererProps {
   showParameters: boolean;
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
+  isEditEnabled: boolean;
   onDeleteNode: (id: string) => void;
   onNodeMove: (id: string, dx: number, dy: number) => void;
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
 }
 
-declare const svgPanZoom: any;
-
 const ElkRenderer: React.FC<ElkRendererProps> = ({ 
   graph, 
   showParameters, 
   selectedNodeId,
   selectedEdgeId,
+  isEditEnabled,
   onDeleteNode, 
   onNodeMove,
   onSelectNode,
@@ -27,7 +27,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
 }) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const viewportRef = useRef<SVGGElement>(null);
-  const panZoomRef = useRef<any>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   
   const [dragState, setDragState] = useState<{
     nodeId: string;
@@ -36,81 +36,11 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     hasMoved: boolean;
   } | null>(null);
 
-  // Track graph id/timestamp to detect layout changes
-  const lastGraphRef = useRef<string | null>(null);
-
   useEffect(() => {
-    let initTimeout: number | null = null;
-
-    if (svgRef.current && graph) {
-      // Create a simple hash to detect if graph structure changed
-      const graphKey = `${graph.width}-${graph.height}-${graph.children?.length}-${graph.edges?.length}`;
-      const graphChanged = lastGraphRef.current !== graphKey;
-      lastGraphRef.current = graphKey;
-
-      if (graphChanged && panZoomRef.current) {
-        // Destroy existing instance when graph layout changes
-        panZoomRef.current.destroy();
-        panZoomRef.current = null;
-      }
-
-      if (!panZoomRef.current) {
-        // Small delay to ensure SVG is fully rendered with new viewBox
-        initTimeout = window.setTimeout(() => {
-          if (svgRef.current) {
-            panZoomRef.current = svgPanZoom(svgRef.current, {
-              zoomEnabled: true,
-              controlIconsEnabled: true,
-              fit: true,
-              center: true,
-              minZoom: 0.01,
-              maxZoom: 100,
-              mouseWheelZoomEnabled: true,
-              // Make mouse-wheel zoom even slower
-              zoomScaleSensitivity: 0.5,
-              viewportSelector: '.svg-pan-zoom_viewport'
-            });
-          }
-        }, 50);
-      }
-    }
-
-    return () => {
-      if (initTimeout !== null) {
-        window.clearTimeout(initTimeout);
-      }
-      // Cleanup on unmount
-      if (panZoomRef.current) {
-        panZoomRef.current.destroy();
-        panZoomRef.current = null;
-      }
-    };
-  }, [graph]);
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat) return;
-      if (event.key.toLowerCase() !== 'f') return;
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-
-      const target = event.target as HTMLElement | null;
-      if (target) {
-        const tagName = target.tagName;
-        if (target.isContentEditable || tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
-          return;
-        }
-      }
-
-      if (panZoomRef.current) {
-        event.preventDefault();
-        panZoomRef.current.fit();
-        panZoomRef.current.center();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+    if (isEditEnabled) return;
+    if (!dragState) return;
+    setDragState(null);
+  }, [isEditEnabled, dragState]);
 
   const getSVGCoords = (e: React.MouseEvent | MouseEvent) => {
     if (!svgRef.current || !viewportRef.current) return { x: 0, y: 0 };
@@ -126,6 +56,10 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
   const handleMouseDown = (e: React.MouseEvent, node: ElkNode) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    if (!isEditEnabled) {
+      onSelectNode(node.id);
+      return;
+    }
     const coords = getSVGCoords(e);
     
     setDragState({
@@ -134,10 +68,6 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       lastY: coords.y,
       hasMoved: false
     });
-
-    if (panZoomRef.current) {
-      panZoomRef.current.disablePan();
-    }
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
@@ -164,9 +94,6 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
         onSelectNode(dragState.nodeId);
       }
       setDragState(null);
-      if (panZoomRef.current) {
-        panZoomRef.current.enablePan();
-      }
     }
   };
 
@@ -371,6 +298,66 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     }));
   }, [graph]);
 
+  const padding = 48;
+  const contentBounds = useMemo(() => {
+    if (!graph) {
+      return { minX: 0, minY: 0, maxX: 800, maxY: 600 };
+    }
+
+    let minX = 0;
+    let minY = 0;
+    let maxX = typeof graph.width === 'number' ? graph.width : 0;
+    let maxY = typeof graph.height === 'number' ? graph.height : 0;
+
+    graph.children?.forEach((node) => {
+      const x = node.x || 0;
+      const y = node.y || 0;
+      const w = node.width || 0;
+      const h = node.height || 0;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x + w);
+      maxY = Math.max(maxY, y + h);
+    });
+
+    graph.edges?.forEach((edge) => {
+      edge.sections?.forEach((section: any) => {
+        const points = [section?.startPoint, ...(section?.bendPoints || []), section?.endPoint]
+          .filter((point: any) => typeof point?.x === 'number' && typeof point?.y === 'number');
+        points.forEach((point: any) => {
+          minX = Math.min(minX, point.x);
+          minY = Math.min(minY, point.y);
+          maxX = Math.max(maxX, point.x);
+          maxY = Math.max(maxY, point.y);
+        });
+      });
+    });
+
+    return { minX, minY, maxX, maxY };
+  }, [graph]);
+
+  const contentWidth = Math.max(1, Math.ceil(contentBounds.maxX - contentBounds.minX));
+  const contentHeight = Math.max(1, Math.ceil(contentBounds.maxY - contentBounds.minY));
+  const originX = padding - contentBounds.minX;
+  const originY = padding - contentBounds.minY;
+  const viewBox = `0 0 ${contentWidth + 2 * padding} ${contentHeight + 2 * padding}`;
+  const edgeCount = graph?.edges?.length || 0;
+  const denseEdgeMode = edgeCount > 140;
+  const ultraDenseEdgeMode = edgeCount > 320;
+  const isRightAlignedLayout = graph?.meta?.['layout.algorithm'] === 'vertical_custom';
+
+  useEffect(() => {
+    if (!graph || !isRightAlignedLayout) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const frameId = window.requestAnimationFrame(() => {
+      container.scrollLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+    });
+
+    return () => window.cancelAnimationFrame(frameId);
+  }, [graph, isRightAlignedLayout, contentWidth, contentHeight]);
+
   if (!graph) {
     return (
       <div className="flex items-center justify-center h-full text-slate-300">
@@ -382,9 +369,6 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       </div>
     );
   }
-
-  const padding = 100;
-  const viewBox = `0 0 ${(graph.width || 800) + 2 * padding} ${(graph.height || 600) + 2 * padding}`;
 
   const renderPort = (port: ElkPort, node: ElkNode) => {
     const side = port.properties?.['org.eclipse.elk.port.side'] || 'WEST';
@@ -538,7 +522,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           stroke={isSelected ? "#4f46e5" : isDragging ? "#818cf8" : "#cbd5e1"}
           strokeWidth={isSelected || isDragging ? "4" : "3"}
           style={isSelected ? { filter: 'drop-shadow(0 0 12px rgba(79, 70, 229, 0.4))' } : {}}
-          className={`transition-all ${isDragging ? 'opacity-90' : 'shadow-md'} cursor-grab active:cursor-grabbing hover:stroke-slate-400`}
+          className={`transition-all ${isDragging ? 'opacity-90' : 'shadow-md'} ${isEditEnabled ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:stroke-slate-400`}
         />
         
         {node.labels?.[0] && (
@@ -570,38 +554,41 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
         )}
 
         {displayParams && (
-          <g transform="translate(22, 75)" pointerEvents="none">
+          <g transform={`translate(${(node.width || 360) - 24}, 78)`} pointerEvents="none">
             {params.slice(0, 10).map((p, i) => (
               <text
                 key={i}
                 x={0}
-                y={i * 18}
-                fill="#64748b"
-                style={{ fontSize: '12px', fontWeight: '600', fontFamily: 'monospace' }}
+                y={i * 21}
+                textAnchor="end"
+                fill="#1e293b"
+                style={{ fontSize: '14px', fontWeight: '700', fontFamily: 'monospace' }}
               >
-                <tspan fill="#94a3b8">{p.name}:</tspan> {p.value}
+                <tspan fill="#334155">{p.name}:</tspan> {p.value}
               </text>
             ))}
           </g>
         )}
 
-        <g 
-          className="cursor-pointer group/del" 
-          onClick={(e) => {
-            e.stopPropagation();
-            onDeleteNode(node.id);
-          }}
-          transform={`translate(${node.width! - 36}, 12)`}
-        >
-          <circle r="13" cx="13" cy="13" fill="#fee2e2" className="group-hover/del:fill-red-500 transition-colors" />
-          <path 
-            d="M8 8L18 18M18 8L8 18" 
-            stroke="#ef4444" 
-            strokeWidth="2" 
-            strokeLinecap="round" 
-            className="group-hover/del:stroke-white transition-colors"
-          />
-        </g>
+        {isEditEnabled && (
+          <g 
+            className="cursor-pointer group/del" 
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteNode(node.id);
+            }}
+            transform={`translate(${node.width! - 36}, 12)`}
+          >
+            <circle r="13" cx="13" cy="13" fill="#fee2e2" className="group-hover/del:fill-red-500 transition-colors" />
+            <path 
+              d="M8 8L18 18M18 8L8 18" 
+              stroke="#ef4444" 
+              strokeWidth="2" 
+              strokeLinecap="round" 
+              className="group-hover/del:stroke-white transition-colors"
+            />
+          </g>
+        )}
 
         {node.ports?.map(port => renderPort(port, node))}
         {node.children?.map(renderNode)}
@@ -662,6 +649,16 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     ): { path: string; junctions: { x: number; y: number }[] } => {
       const baseOffset = 40;
       const junctions: { x: number; y: number }[] = [];
+      const routeMinX = contentBounds.minX + 8;
+      const routeMaxX = contentBounds.maxX - 8;
+      const routeMinY = contentBounds.minY + 8;
+      const routeMaxY = contentBounds.maxY - 8;
+      const clamp = (value: number, min: number, max: number) => {
+        if (max <= min) return value;
+        return Math.max(min, Math.min(max, value));
+      };
+      const clampX = (value: number) => clamp(value, routeMinX, routeMaxX);
+      const clampY = (value: number) => clamp(value, routeMinY, routeMaxY);
 
       // Exit stub from source
       let sx = src.x, sy = src.y;
@@ -676,6 +673,11 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       else if (tgt.side === 'WEST')  tx -= baseOffset;
       else if (tgt.side === 'NORTH') ty -= baseOffset;
       else if (tgt.side === 'SOUTH') ty += baseOffset;
+
+      sx = clampX(sx);
+      tx = clampX(tx);
+      sy = clampY(sy);
+      ty = clampY(ty);
 
       if (hasFanOut && edgeIndex === 0) {
         junctions.push({ x: sx, y: sy });
@@ -718,7 +720,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       //    Each edge in a group has a distinct channelOffset → distinct column.
       const baseMidX = (sx + tx) / 2 + channelOffset;
       for (const s of fineShifts) {
-        const midX = baseMidX + s * step;
+        const midX = clampX(baseMidX + s * step);
         if (is3SegClear({x: midX, y: sy}, {x: midX, y: ty})) {
           return {
             path: `M ${src.x} ${src.y} L ${sx} ${sy} L ${midX} ${sy} L ${midX} ${ty} L ${tx} ${ty} L ${tgt.x} ${tgt.y}`,
@@ -730,7 +732,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       // 2. V-H-V: preferred midY = (sy+ty)/2 + channelOffset
       const baseMidY = (sy + ty) / 2 + channelOffset;
       for (const s of fineShifts) {
-        const midY = baseMidY + s * step;
+        const midY = clampY(baseMidY + s * step);
         if (is3SegClear({x: sx, y: midY}, {x: tx, y: midY})) {
           return {
             path: `M ${src.x} ${src.y} L ${sx} ${sy} L ${sx} ${midY} L ${tx} ${midY} L ${tx} ${ty} L ${tgt.x} ${tgt.y}`,
@@ -742,228 +744,231 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       // 3. Wide box-detour for EAST→WEST feedback (source right of target)
       if (src.side === 'EAST' && tgt.side === 'WEST' && tx <= sx) {
         const detour = 80 + Math.abs(channelOffset);
-        const midY   = (sy + ty) / 2 + channelOffset;
+        const midY = clampY((sy + ty) / 2 + channelOffset);
+        const rightDetourX = clampX(sx + detour);
+        const leftDetourX = clampX(tx - detour);
         return {
-          path: `M ${src.x} ${src.y} L ${sx} ${sy} L ${sx + detour} ${sy} L ${sx + detour} ${midY} L ${tx - detour} ${midY} L ${tx - detour} ${ty} L ${tx} ${ty} L ${tgt.x} ${tgt.y}`,
+          path: `M ${src.x} ${src.y} L ${sx} ${sy} L ${rightDetourX} ${sy} L ${rightDetourX} ${midY} L ${leftDetourX} ${midY} L ${leftDetourX} ${ty} L ${tx} ${ty} L ${tgt.x} ${tgt.y}`,
           junctions,
         };
       }
 
       // 4. Last resort: forced H-V-H at the preferred column (ignores obstacles)
+      const fallbackMidX = clampX(baseMidX);
       return {
-        path: `M ${src.x} ${src.y} L ${sx} ${sy} L ${baseMidX} ${sy} L ${baseMidX} ${ty} L ${tx} ${ty} L ${tgt.x} ${tgt.y}`,
+        path: `M ${src.x} ${src.y} L ${sx} ${sy} L ${fallbackMidX} ${sy} L ${fallbackMidX} ${ty} L ${tx} ${ty} L ${tgt.x} ${tgt.y}`,
         junctions,
       };
     };
 
-    if (hasSections) {
-      const sectionPath = edge.sections!
-        .map((section) => {
-          let d = `M ${section.startPoint.x} ${section.startPoint.y}`;
-          section.bendPoints?.forEach((bp: any) => {
-            d += ` L ${bp.x} ${bp.y}`;
-          });
-          d += ` L ${section.endPoint.x} ${section.endPoint.y}`;
-          return d;
-        })
-        .join(' ');
+    let sectionPath = '';
+    let hasSectionPath = false;
+    let sectionsAreOrthogonal = true;
 
+    if (hasSections) {
+      const sectionPaths: string[] = [];
+      edge.sections!.forEach((section: any) => {
+        const points = [section?.startPoint, ...(section?.bendPoints || []), section?.endPoint]
+          .filter((point: any) => typeof point?.x === 'number' && typeof point?.y === 'number');
+        if (points.length < 2) return;
+        hasSectionPath = true;
+
+        for (let i = 1; i < points.length; i += 1) {
+          const prev = points[i - 1];
+          const current = points[i];
+          const horizontal = Math.abs(prev.y - current.y) <= 0.5;
+          const vertical = Math.abs(prev.x - current.x) <= 0.5;
+          if (!horizontal && !vertical) {
+            sectionsAreOrthogonal = false;
+            break;
+          }
+        }
+
+        let d = `M ${points[0].x} ${points[0].y}`;
+        for (let i = 1; i < points.length; i += 1) {
+          d += ` L ${points[i].x} ${points[i].y}`;
+        }
+        sectionPaths.push(d);
+      });
+      sectionPath = sectionPaths.join(' ');
+    }
+
+    const renderPathGroup = (path: string, junctions: Array<{ x: number; y: number }> = []) => {
       const isSelected = selectedEdgeId === edge.id;
       const flowDash = edge.isVector ? '16 10' : '10 8';
       const flowDuration = edge.isVector ? '0.9s' : '1.25s';
+      const showMarkers = !denseEdgeMode;
+      const showAnimatedFlow = isSelected;
+      const showHitArea = !denseEdgeMode;
+      const showJunctions = !denseEdgeMode;
+      const baseStrokeWidth = ultraDenseEdgeMode
+        ? (edge.isVector ? "2.1" : "1.2")
+        : denseEdgeMode
+          ? (edge.isVector ? "2.6" : "1.6")
+          : (edge.isVector ? "3.5" : "2");
+      const baseOpacity = denseEdgeMode ? (isSelected ? 1 : 0.72) : (isSelected ? 1 : 0.55);
 
       return (
         <g key={edge.id}>
-          <title>{tooltipText}</title>
-          <defs>
-            <marker id={markerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
-              <path d="M0,0 L14,7 L0,14 Z" fill={edgeColor} />
-            </marker>
-            <marker id={selectedMarkerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
-              <path d="M0,0 L14,7 L0,14 Z" fill="#2563eb" />
-            </marker>
-          </defs>
+          {!denseEdgeMode && <title>{tooltipText}</title>}
+          {showMarkers && (
+            <defs>
+              <marker id={markerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
+                <path d="M0,0 L14,7 L0,14 Z" fill={edgeColor} />
+              </marker>
+              <marker id={selectedMarkerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
+                <path d="M0,0 L14,7 L0,14 Z" fill="#2563eb" />
+              </marker>
+            </defs>
+          )}
           <path
-            d={sectionPath}
+            d={path}
             fill="none"
             stroke={edgeColor}
-            strokeWidth={edge.isVector ? "3.5" : "2"}
-            markerEnd={`url(#${markerId})`}
+            strokeWidth={baseStrokeWidth}
+            markerEnd={showMarkers ? `url(#${markerId})` : undefined}
             strokeLinejoin="round"
-            opacity={isSelected ? 1 : 0.55}
-          />
-          <path
-            d={sectionPath}
-            fill="none"
-            stroke="#ffffff"
-            strokeWidth={edge.isVector ? "1.8" : "1.4"}
-            strokeDasharray={flowDash}
-            strokeLinecap="round"
-            opacity={isSelected ? 0.95 : 0.75}
-            className="net-flow-path"
-            style={{ animationDuration: flowDuration }}
-            pointerEvents="none"
-          />
-          <path
-            d={sectionPath}
-            fill="none"
-            stroke="transparent"
-            strokeWidth={edge.isVector ? "12" : "10"}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectEdge(edge.id);
-            }}
+            strokeLinecap={denseEdgeMode ? 'butt' : 'round'}
+            shapeRendering={denseEdgeMode ? 'crispEdges' : 'geometricPrecision'}
+            opacity={baseOpacity}
+            pointerEvents={showHitArea ? undefined : 'visibleStroke'}
+            onClick={
+              showHitArea
+                ? undefined
+                : (e) => {
+                    e.stopPropagation();
+                    onSelectEdge(edge.id);
+                  }
+            }
           />
           {isSelected && (
             <>
+              {!denseEdgeMode && (
+                <path
+                  d={path}
+                  fill="none"
+                  stroke="#ffffff"
+                  strokeWidth={edge.isVector ? "9" : "7"}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  opacity={0.95}
+                />
+              )}
               <path
-                d={sectionPath}
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth={edge.isVector ? "9" : "7"}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                opacity={0.95}
-              />
-              <path
-                d={sectionPath}
+                d={path}
                 fill="none"
                 stroke="#2563eb"
-                strokeWidth={edge.isVector ? "6" : "4.5"}
-                markerEnd={`url(#${selectedMarkerId})`}
+                strokeWidth={denseEdgeMode ? (edge.isVector ? "4.5" : "3.5") : (edge.isVector ? "6" : "4.5")}
+                markerEnd={showMarkers ? `url(#${selectedMarkerId})` : undefined}
                 strokeLinejoin="round"
                 strokeLinecap="round"
+                shapeRendering={denseEdgeMode ? 'crispEdges' : 'geometricPrecision'}
                 opacity={1}
               />
             </>
           )}
-        </g>
-      );
-    }
-
-    if (!sourcePos || !targetPos) return null;
-    
-    const sourceAnchor = getAnchor(sourcePos);
-    const targetAnchor = getAnchor(targetPos);
-    const { path, junctions } = createSchematicPath(sourceAnchor, targetAnchor);
-    
-    const isSelected = selectedEdgeId === edge.id;
-    const flowDash = edge.isVector ? '16 10' : '10 8';
-    const flowDuration = edge.isVector ? '0.9s' : '1.25s';
-
-    return (
-      <g key={edge.id}>
-        <title>{tooltipText}</title>
-        <defs>
-          <marker id={markerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
-            <path d="M0,0 L14,7 L0,14 Z" fill={edgeColor} />
-          </marker>
-          <marker id={selectedMarkerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
-            <path d="M0,0 L14,7 L0,14 Z" fill="#2563eb" />
-          </marker>
-        </defs>
-        {/* Main wire path */}
-        <path
-          d={path}
-          fill="none"
-          stroke={edgeColor}
-          strokeWidth={edge.isVector ? "3.5" : "2"}
-          markerEnd={`url(#${markerId})`}
-          strokeLinejoin="round"
-          opacity={isSelected ? 1 : 0.55}
-        />
-        <path
-          d={path}
-          fill="none"
-          stroke="#ffffff"
-          strokeWidth={edge.isVector ? "1.8" : "1.4"}
-          strokeDasharray={flowDash}
-          strokeLinecap="round"
-          opacity={isSelected ? 0.95 : 0.75}
-          className="net-flow-path"
-          style={{ animationDuration: flowDuration }}
-          pointerEvents="none"
-        />
-        {/* Hit area for selection */}
-        <path
-          d={path}
-          fill="none"
-          stroke="transparent"
-          strokeWidth={edge.isVector ? "12" : "10"}
-          onClick={(e) => {
-            e.stopPropagation();
-            onSelectEdge(edge.id);
-          }}
-        />
-        {isSelected && (
-          <>
+          {showAnimatedFlow && (
             <path
               d={path}
               fill="none"
               stroke="#ffffff"
-              strokeWidth={edge.isVector ? "9" : "7"}
-              strokeLinejoin="round"
+              strokeWidth={edge.isVector ? "2.2" : "1.8"}
+              strokeDasharray={flowDash}
               strokeLinecap="round"
-              opacity={0.95}
+              opacity={1}
+              className="net-flow-path"
+              style={{ animationDuration: flowDuration }}
+              pointerEvents="none"
             />
+          )}
+          {showHitArea && (
             <path
               d={path}
               fill="none"
-              stroke="#2563eb"
-              strokeWidth={edge.isVector ? "6" : "4.5"}
-              markerEnd={`url(#${selectedMarkerId})`}
-              strokeLinejoin="round"
-              strokeLinecap="round"
-              opacity={1}
+              stroke="transparent"
+              strokeWidth={edge.isVector ? "12" : "10"}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectEdge(edge.id);
+              }}
             />
-          </>
-        )}
-        {/* Junction points (filled circles where wires branch) */}
-        {junctions.map((j, idx) => (
-          <circle
-            key={`junction-${idx}`}
-            cx={j.x}
-            cy={j.y}
-            r={edge.isVector ? 5 : 4}
-            fill={edgeColor}
-          />
-        ))}
-      </g>
-    );
+          )}
+          {showJunctions && junctions.map((j, idx) => (
+            <circle
+              key={`junction-${idx}`}
+              cx={j.x}
+              cy={j.y}
+              r={edge.isVector ? 5 : 4}
+              fill={edgeColor}
+            />
+          ))}
+        </g>
+      );
+    };
+
+    if (hasSectionPath && sectionsAreOrthogonal) {
+      return renderPathGroup(sectionPath);
+    }
+
+    if (sourcePos && targetPos) {
+      const sourceAnchor = getAnchor(sourcePos);
+      const targetAnchor = getAnchor(targetPos);
+      const { path, junctions } = createSchematicPath(sourceAnchor, targetAnchor);
+      return renderPathGroup(path, junctions);
+    }
+
+    if (hasSectionPath) {
+      return renderPathGroup(sectionPath);
+    }
+
+    return null;
   };
 
+  const canvasWidth = contentWidth + 2 * padding;
+  const canvasHeight = contentHeight + 2 * padding;
+
   return (
-    <svg
-      id="main-elk-svg"
-      ref={svgRef}
-      className={`w-full h-full bg-white ${dragState ? 'cursor-grabbing' : ''}`}
-      viewBox={viewBox}
-      xmlns="http://www.w3.org/2000/svg"
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
-      onClick={handleSvgClick}
+    <div
+      ref={scrollContainerRef}
+      className="w-full h-full min-w-0 min-h-0 overflow-scroll bg-white"
+      style={{ contain: 'layout paint size', willChange: 'scroll-position' }}
     >
-      <style>
-        {`
-          @keyframes netFlow {
-            from { stroke-dashoffset: 24; }
-            to { stroke-dashoffset: 0; }
-          }
-          .net-flow-path {
-            animation-name: netFlow;
-            animation-timing-function: linear;
-            animation-iteration-count: infinite;
-          }
-        `}
-      </style>
-      <g className="svg-pan-zoom_viewport" ref={viewportRef}>
-        <g transform={`translate(${padding}, ${padding})`}>
-          {graph.edges?.map(renderEdge)}
-          {graph.children?.map(renderNode)}
-        </g>
-      </g>
-    </svg>
+      <div style={{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, marginLeft: isRightAlignedLayout ? 'auto' : undefined }}>
+        <svg
+          id="main-elk-svg"
+          ref={svgRef}
+          className={`block ${dragState ? 'cursor-grabbing' : ''}`}
+          width={canvasWidth}
+          height={canvasHeight}
+          viewBox={viewBox}
+          xmlns="http://www.w3.org/2000/svg"
+          onMouseMove={handleMouseMove}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={handleMouseUp}
+          onClick={handleSvgClick}
+        >
+          <style>
+            {`
+              @keyframes netFlow {
+                from { stroke-dashoffset: 24; }
+                to { stroke-dashoffset: 0; }
+              }
+              .net-flow-path {
+                animation-name: netFlow;
+                animation-timing-function: linear;
+                animation-iteration-count: infinite;
+              }
+            `}
+          </style>
+          <g className="svg-pan-zoom_viewport" ref={viewportRef}>
+            <g transform={`translate(${originX}, ${originY})`}>
+              {graph.edges?.map(renderEdge)}
+              {graph.children?.map(renderNode)}
+            </g>
+          </g>
+        </svg>
+      </div>
+    </div>
   );
 };
 

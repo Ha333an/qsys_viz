@@ -17,6 +17,7 @@ type LayoutContext = {
 };
 type PersistedViewState = {
   sidebarVisible?: boolean;
+  editEnabled?: boolean;
 };
 
 const cloneGraph = (graph: ElkNode): ElkNode => JSON.parse(JSON.stringify(graph));
@@ -31,7 +32,7 @@ const buildLayoutGraph = (
 ): ElkNode => {
   const g = cloneGraph(graph);
   const isRadial = opt.algorithm === 'radial';
-  const effectiveRouting = isRadial && opt.routing === 'ORTHOGONAL' ? 'POLYLINE' : opt.routing;
+  const effectiveRouting = opt.routing;
   const largestNodeDimension = (g.children ?? []).reduce((max, node) => {
     const w = typeof node.width === 'number' ? node.width : 0;
     const h = typeof node.height === 'number' ? node.height : 0;
@@ -142,6 +143,7 @@ const applyQuartusVerticalLayout = (graph: ElkNode): ElkNode => {
   const nodes = graph.children ?? [];
   const edges = graph.edges ?? [];
   if (nodes.length === 0) return graph;
+  graph.meta = { ...(graph.meta || {}), 'layout.algorithm': 'vertical_custom' };
 
   const trackBySource = new Map<string, number>();
   const sourcePorts = Array.from(new Set(edges.map(edge => edge.sources?.[0]).filter((id): id is string => Boolean(id)))).sort((a, b) => a.localeCompare(b));
@@ -235,7 +237,7 @@ const applyQuartusVerticalLayout = (graph: ElkNode): ElkNode => {
   });
 
   const maxRight = nodes.reduce((max, node) => Math.max(max, (node.x || 0) + (node.width || 360)), 0);
-  graph.width = Math.max(maxRight + 100, nodeX + 520);
+  graph.width = Math.max(maxRight, nodeX + 360);
   graph.height = Math.max(yCursor + 20, 240);
   return graph;
 };
@@ -277,9 +279,8 @@ const App: React.FC = () => {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [isVsCode, setIsVsCode] = useState(false);
   const [sidebarVisible, setSidebarVisible] = useState(true);
+  const [editEnabled, setEditEnabled] = useState(false);
   const [addressMapVisible, setAddressMapVisible] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(280);
-  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   
   const [portOverrides, setPortOverrides] = useState<Record<string, PortSide>>({});
 
@@ -313,32 +314,16 @@ const App: React.FC = () => {
     if (typeof state.sidebarVisible === 'boolean') {
       setSidebarVisible(state.sidebarVisible);
     }
+    if (typeof state.editEnabled === 'boolean') {
+      setEditEnabled(state.editEnabled);
+    }
   }, [vscodeApi]);
 
   useEffect(() => {
     if (!vscodeApi) return;
     const current = (vscodeApi.getState?.() as PersistedViewState | undefined) ?? {};
-    vscodeApi.setState?.({ ...current, sidebarVisible });
-  }, [vscodeApi, sidebarVisible]);
-
-  useEffect(() => {
-    const onMouseMove = (e: MouseEvent) => {
-      if (!isResizingSidebar) return;
-      const newWidth = Math.min(Math.max(240, window.innerWidth - e.clientX), 640);
-      setSidebarWidth(newWidth);
-    };
-
-    const onMouseUp = () => {
-      if (isResizingSidebar) setIsResizingSidebar(false);
-    };
-
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-    return () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-  }, [isResizingSidebar]);
+    vscodeApi.setState?.({ ...current, sidebarVisible, editEnabled });
+  }, [vscodeApi, sidebarVisible, editEnabled]);
 
   useEffect(() => {
     latestContextRef.current = {
@@ -442,14 +427,13 @@ const App: React.FC = () => {
     visibleEdges.forEach(edge => {
       const sourceNodeId = edge.sources[0]?.split('.')[0] || '';
       const targetNodeId = edge.targets[0]?.split('.')[0] || '';
-      const isExternalEdge = sourceNodeId.startsWith('__external_') || targetNodeId.startsWith('__external_');
-      if (isExternalEdge) return;
       if (sourceNodeId) connected.add(sourceNodeId);
       if (targetNodeId) connected.add(targetNodeId);
     });
 
     const toHide = new Set<string>();
     originalGraph.children?.forEach(node => {
+      if (node.id.startsWith('__external_')) return;
       if (!connected.has(node.id)) toHide.add(node.id);
     });
 
@@ -505,6 +489,7 @@ const App: React.FC = () => {
     };
 
   const handleNodeMove = useCallback((id: string, dx: number, dy: number) => {
+    if (!editEnabled) return;
     setLayoutedGraph(prev => {
       if (!prev || !prev.children) return prev;
       const next = { ...prev };
@@ -519,10 +504,13 @@ const App: React.FC = () => {
       }
       return next;
     });
-  }, []);
+  }, [editEnabled]);
 
   const exportToDrawIo = () => {
     if (!layoutedGraph) return;
+    const DRAWIO_OFFSET = 100;
+    const DRAWIO_NODE_EXTRA_HEIGHT = 20;
+    const DRAWIO_MIN_PORT_BOTTOM_PADDING = 28;
 
     let xml = `<?xml version="1.0" encoding="UTF-8"?>
 <mxfile host="Electron" modified="${new Date().toISOString()}" agent="qsysViz" version="20.0.0">
@@ -532,12 +520,23 @@ const App: React.FC = () => {
         <mxCell id="0" />
         <mxCell id="1" parent="0" />`;
 
+    const portCenterMap = new Map<string, { x: number; y: number; side: string }>();
+
     layoutedGraph.children?.forEach((node) => {
       const label = node.labels?.[0]?.text || node.id;
-      const x = (node.x || 0) + 100;
-      const y = (node.y || 0) + 100;
+      const x = (node.x || 0) + DRAWIO_OFFSET;
+      const y = (node.y || 0) + DRAWIO_OFFSET;
       const w = node.width || 360;
-      const h = node.height || 150;
+      const baseHeight = node.height || 150;
+      const maxPortBottom = (node.ports || []).reduce((max, port) => {
+        const py = port.y || 0;
+        const ph = port.height || 22;
+        return Math.max(max, py + ph);
+      }, 0);
+      const h = Math.max(
+        baseHeight + DRAWIO_NODE_EXTRA_HEIGHT,
+        maxPortBottom + DRAWIO_MIN_PORT_BOTTOM_PADDING
+      );
       const nodeId = escapeXml(node.id);
       const safeLabel = escapeXml(String(label));
       xml += `
@@ -552,9 +551,14 @@ const App: React.FC = () => {
         const ph = port.height || 22;
         const pLabel = port.meta?.label || '';
         const color = port.meta?.['interface.color'] || '#94a3b8';
-        const side = port.properties?.['org.eclipse.elk.port.side'] || 'WEST';
+        const side = String(port.properties?.['org.eclipse.elk.port.side'] || 'WEST');
         const portId = escapeXml(port.id);
         const safePortLabel = escapeXml(String(pLabel));
+        portCenterMap.set(port.id, {
+          x: Math.round(x + px + pw / 2),
+          y: Math.round(y + py + ph / 2),
+          side,
+        });
         
         let labelAlign = 'left';
         if (side === 'EAST') labelAlign = 'right';
@@ -572,13 +576,71 @@ const App: React.FC = () => {
     });
 
     layoutedGraph.edges?.forEach((edge, i) => {
-      const sourceId = escapeXml(edge.sources[0]);
-      const targetId = escapeXml(edge.targets[0]);
+      const rawSourceId = edge.sources?.[0];
+      const rawTargetId = edge.targets?.[0];
+      if (!rawSourceId || !rawTargetId) return;
+      const sourceId = escapeXml(rawSourceId);
+      const targetId = escapeXml(rawTargetId);
       const color = edge.meta?.['edge.color'] || '#475569';
       const strokeWidth = edge.isVector ? 5 : 2.5;
+      const sourcePos = portCenterMap.get(rawSourceId);
+      const targetPos = portCenterMap.get(rawTargetId);
+
+      const waypoints: Array<{ x: number; y: number }> = [];
+      edge.sections?.forEach((section: any) => {
+        const pushPoint = (point: any) => {
+          if (typeof point?.x === 'number' && typeof point?.y === 'number') {
+            waypoints.push({
+              x: Math.round(point.x + DRAWIO_OFFSET),
+              y: Math.round(point.y + DRAWIO_OFFSET),
+            });
+          }
+        };
+
+        pushPoint(section?.startPoint);
+        section?.bendPoints?.forEach((bp: any) => pushPoint(bp));
+        pushPoint(section?.endPoint);
+      });
+
+      if (waypoints.length === 0 && sourcePos && targetPos) {
+        const dx = Math.abs(sourcePos.x - targetPos.x);
+        const dy = Math.abs(sourcePos.y - targetPos.y);
+
+        if (sourcePos.side === 'WEST' || sourcePos.side === 'EAST') {
+          const laneX = Math.round(Math.min(sourcePos.x, targetPos.x) - Math.max(36, Math.floor(dx * 0.2)));
+          waypoints.push({ x: laneX, y: sourcePos.y });
+          waypoints.push({ x: laneX, y: targetPos.y });
+        } else if (sourcePos.side === 'NORTH' || sourcePos.side === 'SOUTH') {
+          const laneY = Math.round(Math.min(sourcePos.y, targetPos.y) - Math.max(24, Math.floor(dy * 0.2)));
+          waypoints.push({ x: sourcePos.x, y: laneY });
+          waypoints.push({ x: targetPos.x, y: laneY });
+        } else if (dx >= dy) {
+          const midX = Math.round((sourcePos.x + targetPos.x) / 2);
+          waypoints.push({ x: midX, y: sourcePos.y });
+          waypoints.push({ x: midX, y: targetPos.y });
+        } else {
+          const midY = Math.round((sourcePos.y + targetPos.y) / 2);
+          waypoints.push({ x: sourcePos.x, y: midY });
+          waypoints.push({ x: targetPos.x, y: midY });
+        }
+      }
+
+      const dedupedPoints = waypoints.filter((pt, idx, arr) =>
+        idx === 0 || pt.x !== arr[idx - 1].x || pt.y !== arr[idx - 1].y
+      );
+      const filteredPoints = dedupedPoints.filter(pt => {
+        if (sourcePos && pt.x === sourcePos.x && pt.y === sourcePos.y) return false;
+        if (targetPos && pt.x === targetPos.x && pt.y === targetPos.y) return false;
+        return true;
+      });
+      const pointsXml = filteredPoints.map(pt => `<mxPoint x="${pt.x}" y="${pt.y}" />`).join('');
+      const geometryXml = pointsXml.length > 0
+        ? `<mxGeometry relative="1" as="geometry"><Array as="points">${pointsXml}</Array></mxGeometry>`
+        : `<mxGeometry relative="1" as="geometry" />`;
+
       xml += `
         <mxCell id="edge_${i}" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=${color};strokeWidth=${strokeWidth};endArrow=block;endFill=1;" edge="1" parent="1" source="${sourceId}" target="${targetId}">
-          <mxGeometry relative="1" as="geometry" />
+          ${geometryXml}
         </mxCell>`;
     });
 
@@ -604,8 +666,8 @@ const App: React.FC = () => {
     if (updates.algorithm === 'vertical_custom') {
       newOptions = { ...newOptions, direction: 'DOWN', routing: 'POLYLINE' };
     }
-    if (updates.algorithm === 'radial' && updates.routing === undefined && newOptions.routing === 'ORTHOGONAL') {
-      newOptions = { ...newOptions, routing: 'POLYLINE' };
+    if (updates.algorithm && updates.algorithm !== 'vertical_custom' && updates.routing === undefined) {
+      newOptions = { ...newOptions, routing: 'ORTHOGONAL' };
     }
     setOptions(newOptions);
     if (originalGraph) runLayout(originalGraph, newOptions, visibleKinds, showParameters, hiddenNodeIds, portOverrides);
@@ -691,11 +753,12 @@ const App: React.FC = () => {
   };
 
   const handleDeleteNode = useCallback((id: string) => {
+    if (!editEnabled) return;
     const next = new Set(hiddenNodeIds);
     next.add(id);
     setHiddenNodeIds(next);
     if (originalGraph) runLayout(originalGraph, options, visibleKinds, showParameters, next, portOverrides);
-  }, [originalGraph, options, visibleKinds, showParameters, hiddenNodeIds, portOverrides, runLayout]);
+  }, [editEnabled, originalGraph, options, visibleKinds, showParameters, hiddenNodeIds, portOverrides, runLayout]);
 
   const restoreAllNodes = () => {
     const emptySet = new Set<string>();
@@ -714,6 +777,7 @@ const App: React.FC = () => {
   }, [selectedEdgeId, layoutedGraph]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!editEnabled) return;
       if (event.key !== 'Delete') return;
       const target = event.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
@@ -727,18 +791,7 @@ const App: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedNodeId, handleDeleteNode]);
-  useEffect(() => {
-    if (!selectedNodeId && !selectedEdgeId) return;
-
-    const timeoutId = window.setTimeout(() => {
-      setSelectedNodeId(null);
-      setSelectedEdgeId(null);
-    }, 5000);
-
-    return () => window.clearTimeout(timeoutId);
-  }, [selectedNodeId, selectedEdgeId]);
-
+  }, [editEnabled, selectedNodeId, handleDeleteNode]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat) return;
@@ -769,7 +822,7 @@ const App: React.FC = () => {
   }, [layoutedGraph]);
 
   const renderAddressMapSection = () => (
-    <section className="p-3 bg-white rounded-lg border border-slate-300 shadow-sm">
+    <section className="p-3 bg-white/90 backdrop-blur-lg rounded-xl border border-slate-200 shadow-sm">
       <div className="flex items-center justify-between mb-2">
         <h4 className="text-[12px] font-black text-slate-700 uppercase tracking-widest">Address Map</h4>
         <button onClick={() => setAddressMapVisible(false)} className="text-xs font-black text-slate-700 hover:text-slate-900">Close</button>
@@ -777,7 +830,7 @@ const App: React.FC = () => {
       <button
         onClick={exportAddressMapCsv}
         disabled={addressMap.masters.length === 0 || addressMap.slaves.length === 0}
-        className="text-xs font-black text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded disabled:opacity-50 disabled:cursor-not-allowed mb-2"
+        className="text-xs font-black text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed mb-2"
       >
         Export CSV
       </button>
@@ -810,13 +863,101 @@ const App: React.FC = () => {
     </section>
   );
 
+  const renderSelectionSection = () => {
+    if (selectedNode) {
+      return (
+        <section className="p-3 bg-white rounded-xl border border-slate-200 shadow-sm">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-black text-slate-800 truncate">{selectedNode.labels?.[0]?.text}</h3>
+              <p className="text-xs text-slate-500 font-bold uppercase truncate">{selectedNode.meta?.kind}</p>
+            </div>
+            <button onClick={() => setSelectedNodeId(null)} className="p-1.5 hover:bg-slate-100 rounded-md text-slate-400 shrink-0">
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
+            </button>
+          </div>
+
+          {selectedNode.meta?.parameters ? (
+            <div>
+              <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Parameters</h4>
+              <div className="space-y-1.5">
+                {(selectedNode.meta.parameters as any[]).map((p, i) => (
+                  <div key={i} className="flex flex-col gap-1 pb-1.5 border-b border-slate-100">
+                    <span className="text-xs font-bold text-slate-500 truncate">{p.name}</span>
+                    <span className="text-xs font-mono font-semibold text-slate-800 truncate bg-slate-50 p-1.5 rounded leading-tight">{p.value}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs font-bold text-slate-400">No parameters available.</div>
+          )}
+        </section>
+      );
+    }
+
+    if (selectedEdge) {
+      const src = resolvePortLabel(selectedEdge.sources[0]);
+      const dst = resolvePortLabel(selectedEdge.targets[0]);
+
+      return (
+        <section className="p-3 bg-white rounded-xl border border-slate-200 shadow-sm">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-black text-slate-800 truncate">Net Details</h3>
+              <p className="text-xs text-slate-500 font-bold uppercase truncate">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Net'}</p>
+            </div>
+            <button onClick={() => setSelectedEdgeId(null)} className="p-1.5 hover:bg-slate-100 rounded-md text-slate-400 shrink-0">
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
+              <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Type</h4>
+              <div className="flex items-center gap-3">
+                <div className="w-4 h-4 rounded-full shrink-0" style={{ backgroundColor: selectedEdge.meta?.['edge.color'] || '#475569' }}></div>
+                <span className="text-xs font-black text-slate-700 truncate">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Unknown'}</span>
+              </div>
+            </section>
+
+            <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
+              <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Endpoints</h4>
+              <div className="space-y-3">
+                <div>
+                  <div className="text-xs font-bold text-slate-400 uppercase">Source</div>
+                  <div className="text-xs font-black text-slate-700 truncate">{src.nodeName}</div>
+                  <div className="text-xs text-slate-500 truncate">{src.portLabel}</div>
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-slate-400 uppercase">Destination</div>
+                  <div className="text-xs font-black text-slate-700 truncate">{dst.nodeName}</div>
+                  <div className="text-xs text-slate-500 truncate">{dst.portLabel}</div>
+                </div>
+              </div>
+            </section>
+
+            <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
+              <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Data Width</h4>
+              <div className="text-xs font-black text-slate-700 truncate">
+                {selectedEdge.meta?.['data.width'] || selectedEdge.meta?.['width'] || selectedEdge.meta?.['edge.width'] || 'Unknown'}
+              </div>
+            </section>
+          </div>
+        </section>
+      );
+    }
+
+    return null;
+  };
+
   const hasAddressMap = addressMapVisible && !loading;
 
   return (
-    <div onDragOver={handleDragOver} onDrop={handleDrop} className="flex flex-col h-screen overflow-hidden bg-slate-100 font-sans">
-      <header className="no-print bg-white border-b border-slate-200 px-4 py-2 flex items-center justify-end shadow-sm z-10">
+    <div onDragOver={handleDragOver} onDrop={handleDrop} className="flex flex-col h-screen overflow-hidden bg-[radial-gradient(circle_at_top_left,#f0f9ff_0%,#eef2ff_42%,#f8fafc_100%)] font-sans text-slate-800">
+      <header className="no-print sticky top-0 bg-white/75 backdrop-blur-xl border-b border-slate-200/80 px-4 py-2 flex items-center justify-end shadow-sm z-10">
         {error && (
-          <div className="mr-auto max-w-[50rem] rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm font-bold text-red-700">
+          <div className="mr-auto max-w-[50rem] rounded-xl border border-red-200 bg-red-50/95 px-3 py-2 text-sm font-bold text-red-700 shadow-sm">
             {error}
           </div>
         )}
@@ -824,36 +965,48 @@ const App: React.FC = () => {
         <div className="flex items-center gap-2">
           {!isVsCode && (
             <>
-              <label className="flex items-center gap-2 text-sm font-bold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 px-4 py-2 rounded-lg cursor-pointer transition-all active:scale-95">
+              <label className="flex items-center gap-2 text-sm font-bold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 px-4 py-2 rounded-xl cursor-pointer transition-all active:scale-[0.99] shadow-sm">
                 Import Qsys
                 <input ref={fileInputRef} type="file" className="hidden" accept=".json,.qsys" onChange={handleFileUpload} />
               </label>
             </>
           )}
-          <button onClick={exportToDrawIo} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-slate-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-4 py-2 rounded-lg shadow-sm transition-all active:scale-95">
+          <button onClick={exportToDrawIo} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-200 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] disabled:opacity-50">
             Export Draw.io
           </button>
-          <button onClick={() => setAddressMapVisible(v => { const next = !v; if (next) setSidebarVisible(false); return next; })} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-slate-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 px-4 py-2 rounded-lg shadow-sm transition-all active:scale-95">
+          <button onClick={() => setAddressMapVisible(v => { const next = !v; if (next) setSidebarVisible(false); return next; })} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-sky-900 bg-sky-100 hover:bg-sky-200 border border-sky-200 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] disabled:opacity-50">
             {addressMapVisible ? 'Hide Address Map' : 'Address Map'}
           </button>
-          <button onClick={() => setSidebarVisible(prev => !prev)} className="flex items-center gap-2 text-sm font-bold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 px-4 py-2 rounded-lg shadow-sm transition-all active:scale-95">
+          <button
+            onClick={() => setEditEnabled(prev => !prev)}
+            className={`flex items-center gap-2 text-sm font-bold border px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] ${
+              editEnabled
+                ? 'text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border-emerald-200'
+                : 'text-amber-900 bg-amber-100 hover:bg-amber-200 border-amber-200'
+            }`}
+          >
+            {editEnabled ? 'Editing: On' : 'Editing: Off'}
+          </button>
+          <button onClick={() => setSidebarVisible(prev => !prev)} className="flex items-center gap-2 text-sm font-bold text-slate-800 bg-white hover:bg-slate-50 border border-slate-200 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99]">
             {sidebarVisible ? 'Hide Sidebar' : 'Show Sidebar'}
           </button>
         </div>
       </header>
 
-      <div className="flex flex-1 overflow-hidden relative">
+      <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden relative">
         {/* Left Sidebar */}
         {!addressMapVisible && (
           <aside 
-            className={`no-print w-80 bg-white border-r border-slate-200 p-4 flex flex-col gap-4 shadow-lg overflow-y-auto absolute left-0 top-0 h-full z-50 transition-transform duration-300 ease-in-out ${sidebarVisible ? 'translate-x-0' : '-translate-x-full'}`}
+            className={`no-print w-96 bg-white/86 backdrop-blur-xl border-r border-slate-200/80 p-4 flex flex-col gap-4 shadow-xl overflow-y-auto absolute left-0 top-0 h-full z-50 transition-transform duration-300 ease-in-out ${sidebarVisible ? 'translate-x-0' : '-translate-x-full'}`}
           >
+          {renderSelectionSection()}
+
           <section>
             <h3 className="text-[13px] font-black text-slate-400 uppercase tracking-widest mb-3">Layout Options</h3>
             <div className="space-y-3">
               <div>
                 <label className="text-sm font-bold text-slate-500 mb-1.5 block">Algorithm</label>
-                <select value={options.algorithm} onChange={(e) => updateOptions({ algorithm: e.target.value as LayoutAlgorithm })} className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500">
+                <select value={options.algorithm} onChange={(e) => updateOptions({ algorithm: e.target.value as LayoutAlgorithm })} className="w-full bg-white border border-slate-200 rounded-xl p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-cyan-500/50">
                   <option value="layered">Layered (Standard)</option>
                   <option value="vertical_custom">Vertical (Quartus-Like)</option>
                   <option value="mrtree">Mr. Tree</option>
@@ -864,7 +1017,7 @@ const App: React.FC = () => {
 
               <div>
                 <label className="text-sm font-bold text-slate-500 mb-1.5 block">Direction</label>
-                <select value={options.direction} onChange={(e) => updateOptions({ direction: e.target.value as LayoutDirection })} className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500">
+                <select value={options.direction} onChange={(e) => updateOptions({ direction: e.target.value as LayoutDirection })} className="w-full bg-white border border-slate-200 rounded-xl p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-cyan-500/50">
                   <option value="DOWN">Top to Bottom</option>
                   <option value="RIGHT">Left to Right</option>
                   <option value="UP">Bottom to Top</option>
@@ -872,11 +1025,11 @@ const App: React.FC = () => {
                 </select>
               </div>
               
-              <button 
-                onClick={triggerReroute}
-                disabled={!originalGraph}
-                className="w-full py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-sm font-black rounded-lg transition-colors flex items-center justify-center gap-2 border border-indigo-200"
-              >
+                <button 
+                  onClick={triggerReroute}
+                  disabled={!originalGraph}
+                  className="w-full py-2 bg-cyan-100 hover:bg-cyan-200 text-cyan-900 text-sm font-black rounded-xl transition-colors flex items-center justify-center gap-2 border border-cyan-200 disabled:opacity-50"
+                >
                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
                 Auto-Reroute Nets
               </button>
@@ -924,27 +1077,29 @@ const App: React.FC = () => {
           </section>
 
           {hiddenNodeIds.size > 0 && (
-            <section className="bg-red-50 p-4 rounded-xl border border-red-100">
+            <section className="bg-rose-50 p-4 rounded-xl border border-rose-100">
               <button 
                 onClick={restoreAllNodes}
-                className="w-full py-2 bg-red-600 hover:bg-red-700 text-white text-sm font-bold rounded-lg transition-colors"
+                className="w-full py-2 bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold rounded-xl transition-colors"
               >
                 Restore {hiddenNodeIds.size} Hidden Blocks
               </button>
             </section>
           )}
+
         </aside>
         )}
 
         {/* Main Workspace */}
-        <main className="flex-1 relative bg-slate-50 overflow-hidden flex">
-          <div className="flex-1 h-full p-8">
-            <div className="w-full h-full bg-white border border-slate-200 overflow-hidden">
+        <main className="flex-1 min-w-0 min-h-0 relative bg-transparent overflow-hidden flex">
+          <div className="flex-1 min-w-0 min-h-0 h-full p-8">
+            <div className="w-full h-full min-w-0 min-h-0 bg-white/90 border border-slate-200/80 rounded-2xl shadow-xl overflow-hidden">
               <ElkRenderer 
                 graph={layoutedGraph} 
                 showParameters={showParameters} 
                 selectedNodeId={selectedNodeId}
                 selectedEdgeId={selectedEdgeId}
+                isEditEnabled={editEnabled}
                 onDeleteNode={handleDeleteNode}
                 onNodeMove={handleNodeMove}
                 onSelectNode={(id) => {
@@ -958,138 +1113,6 @@ const App: React.FC = () => {
               />
             </div>
           </div>
-
-          {/* Right Inspector Panel */}
-          {selectedNode && !addressMapVisible && (
-            <aside className="bg-white border-l border-slate-200 flex flex-col shadow-xl z-20 animate-in slide-in-from-right duration-300 relative" style={{ width: sidebarWidth }}>
-              <div
-                className="absolute left-0 top-0 h-full w-0.5 cursor-col-resize bg-slate-300 hover:bg-slate-400"
-                onMouseDown={() => setIsResizingSidebar(true)}
-              />
-              <div className="p-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-                <div className="overflow-hidden">
-                  <h3 className="text-base font-black text-slate-800 truncate">{selectedNode.labels?.[0]?.text}</h3>
-                  <p className="text-xs text-slate-500 font-bold uppercase truncate">{selectedNode.meta?.kind}</p>
-                </div>
-                <button onClick={() => setSelectedNodeId(null)} className="p-1.5 hover:bg-slate-200 rounded-md text-slate-400">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-3 space-y-4">
-                <section>
-                  <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-3 flex items-center gap-2">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" /></svg>
-                    Interface Locations
-                  </h4>
-                  <div className="space-y-2">
-                    {selectedNode.ports?.map(port => (
-                      <div key={port.id} className="p-2 bg-slate-50 rounded-lg border border-slate-100">
-                        <div className="flex items-center justify-between mb-2">
-                          <span className="text-xs font-black text-slate-700 truncate mr-2" title={port.meta?.label}>
-                            {port.meta?.label}
-                          </span>
-                          <div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: port.meta?.['interface.color'] }}></div>
-                        </div>
-                        <div className="grid grid-cols-5 gap-1">
-                          {['AUTO', 'NORTH', 'SOUTH', 'WEST', 'EAST'].map((side) => {
-                            const currentSide = portOverrides[port.id] || (port.properties?.['org.eclipse.elk.port.side'] ?? 'AUTO');
-                            const isSelected = currentSide === side;
-                            return (
-                              <button
-                                key={side}
-                                onClick={() => setPortSide(port.id, side as PortSide)}
-                                className={`text-xs font-black py-1.5 rounded-md transition-all border ${
-                                  isSelected 
-                                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' 
-                                    : 'bg-white text-slate-500 border-slate-200 hover:border-indigo-300'
-                                }`}
-                              >
-                                {side === 'AUTO' ? 'A' : side[0]}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-                
-                {selectedNode.meta?.parameters && (
-                  <section>
-                    <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-3">Parameters</h4>
-                    <div className="space-y-1">
-                      {(selectedNode.meta.parameters as any[]).map((p, i) => (
-                        <div key={i} className="flex flex-col gap-1 pb-1.5 border-b border-slate-50">
-                          <span className="text-xs font-bold text-slate-400 truncate">{p.name}</span>
-                          <span className="text-xs font-mono font-medium text-slate-700 truncate bg-slate-50 p-1.5 rounded leading-tight">{p.value}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                )}
-              </div>
-            </aside>
-          )}
-
-          {selectedEdge && !selectedNode && !addressMapVisible && (
-            <aside className="bg-white border-l border-slate-200 flex flex-col shadow-xl z-20 animate-in slide-in-from-right duration-300 relative" style={{ width: sidebarWidth }}>
-              <div
-                className="absolute left-0 top-0 h-full w-0.5 cursor-col-resize bg-slate-300 hover:bg-slate-400"
-                onMouseDown={() => setIsResizingSidebar(true)}
-              />
-              <div className="p-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-                <div className="overflow-hidden">
-                  <h3 className="text-base font-black text-slate-800 truncate">Net Details</h3>
-                  <p className="text-xs text-slate-500 font-bold uppercase truncate">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Net'}</p>
-                </div>
-                <button onClick={() => setSelectedEdgeId(null)} className="p-1.5 hover:bg-slate-200 rounded-md text-slate-400">
-                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-3 space-y-3">
-                <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
-                  <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Type</h4>
-                  <div className="flex items-center gap-3">
-                    <div className="w-4 h-4 rounded-full" style={{ backgroundColor: selectedEdge.meta?.['edge.color'] || '#475569' }}></div>
-                    <span className="text-xs font-black text-slate-700">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Unknown'}</span>
-                  </div>
-                </section>
-
-                <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
-                  <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Endpoints</h4>
-                  <div className="space-y-4">
-                    {(() => {
-                      const src = resolvePortLabel(selectedEdge.sources[0]);
-                      const dst = resolvePortLabel(selectedEdge.targets[0]);
-                      return (
-                        <>
-                          <div>
-                            <div className="text-xs font-bold text-slate-400 uppercase">Source</div>
-                            <div className="text-xs font-black text-slate-700">{src.nodeName}</div>
-                            <div className="text-xs text-slate-500">{src.portLabel}</div>
-                          </div>
-                          <div>
-                            <div className="text-xs font-bold text-slate-400 uppercase">Destination</div>
-                            <div className="text-xs font-black text-slate-700">{dst.nodeName}</div>
-                            <div className="text-xs text-slate-500">{dst.portLabel}</div>
-                          </div>
-                        </>
-                      );
-                    })()}
-                  </div>
-                </section>
-
-                <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
-                  <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Data Width</h4>
-                  <div className="text-xs font-black text-slate-700">
-                    {selectedEdge.meta?.['data.width'] || selectedEdge.meta?.['width'] || selectedEdge.meta?.['edge.width'] || 'Unknown'}
-                  </div>
-                </section>
-              </div>
-            </aside>
-          )}
 
           {hasAddressMap && (
             <section className="no-print absolute inset-0 z-40 bg-white overflow-hidden p-2">
