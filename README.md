@@ -11,14 +11,15 @@ It helps you inspect connectivity, filter interfaces, inspect modules and nets, 
 - Open `.qsys` files directly in VS Code as an interactive diagram.
 - Default `Vertical (Quartus-Like)` layout for connection readability.
 - Additional layout modes (`Layered`, `Radial`, `Force`, `Mr. Tree`).
+- Dark UI theme for the toolbar, side panel, address map, and diagram canvas.
 - Per-interface color legend and visibility filtering.
 - `Hide Unconnected Modules` based on currently visible nets.
 - Address Map overlay with CSV export.
 - Draw.io export (`.drawio`).
 - Net tooltips on hover: `Net`, `Type`, `Source`.
-- Directional port glyphs (input/output triangles) and animated net flow.
+- Directional port glyphs (input/output triangles), junction dots, and selected net flow animation.
+- Module focus mode: click a module to isolate its directly connected neighborhood.
 - Sidebar visibility toggle button and `S` keyboard shortcut.
-- Viewport fit/center with `F` keyboard shortcut.
 
 ## Usage
 
@@ -32,6 +33,7 @@ It helps you inspect connectivity, filter interfaces, inspect modules and nets, 
 
 - `F`: Fit and center the diagram.
 - `S`: Toggle left sidebar visibility.
+- `Esc`: Clear the current module/net focus.
 - `Delete`: Hide selected module.
 
 Shortcuts are ignored while typing in inputs/editable fields.
@@ -39,8 +41,9 @@ Shortcuts are ignored while typing in inputs/editable fields.
 ## Build and Package
 
 1. `npm install`
-2. `npm run compile`
-3. `npm run package`
+2. `npm test`
+3. `npm run compile`
+4. `npm run package`
 
 Install the generated `.vsix` via `Extensions: Install from VSIX...` in VS Code.
 

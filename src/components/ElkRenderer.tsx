@@ -190,6 +190,70 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     return groups;
   }, [graph]);
 
+  const edgesByTarget = useMemo(() => {
+    const groups = new Map<string, ElkEdge[]>();
+    graph?.edges?.forEach(edge => {
+      const targetId = edge.targets[0];
+      if (!groups.has(targetId)) {
+        groups.set(targetId, []);
+      }
+      groups.get(targetId)!.push(edge);
+    });
+    return groups;
+  }, [graph]);
+
+  const getEdgeKindKey = (edge: ElkEdge) =>
+    String(edge.meta?.['edge.type'] || edge.labels?.[0]?.text || 'unknown').toLowerCase();
+
+  const isAvalonMemoryMapped = (edge: ElkEdge) => {
+    const connectionKind = String(edge.meta?.['connection.kind'] || '').toLowerCase();
+    const edgeKind = getEdgeKindKey(edge);
+    return (connectionKind === 'avalon' || edgeKind === 'avalon' || edgeKind.includes('avalon_mm'))
+      && !edgeKind.includes('streaming');
+  };
+
+  const shouldAnimateAsFanout = (edge: ElkEdge) => {
+    const edgeKind = getEdgeKindKey(edge);
+    return edgeKind !== 'external' && !isAvalonMemoryMapped(edge);
+  };
+
+  const selectedFanoutContext = useMemo(() => {
+    if (!selectedEdgeId) return null;
+
+    const selectedEdge = graph?.edges?.find(edge => edge.id === selectedEdgeId);
+    if (!selectedEdge || !shouldAnimateAsFanout(selectedEdge)) return null;
+
+    const sourceId = selectedEdge?.sources?.[0];
+    if (!sourceId) return null;
+    const selectedKind = getEdgeKindKey(selectedEdge);
+
+    const siblings = (edgesBySource.get(sourceId) || [])
+      .filter(edge => shouldAnimateAsFanout(edge) && getEdgeKindKey(edge) === selectedKind);
+    const uniqueTargets = new Set(
+      siblings
+        .map(edge => edge.targets?.[0])
+        .filter((targetId): targetId is string => Boolean(targetId))
+    );
+
+    return uniqueTargets.size > 1 ? { sourceId, kindKey: selectedKind } : null;
+  }, [graph, selectedEdgeId, edgesBySource]);
+
+  const orderedEdges = useMemo(() => {
+    const edges = graph?.edges || [];
+    if (!selectedEdgeId) return edges;
+
+    return [...edges].sort((a, b) => {
+      const aSelected =
+        a.id === selectedEdgeId ||
+        (!!selectedFanoutContext && a.sources?.[0] === selectedFanoutContext.sourceId && getEdgeKindKey(a) === selectedFanoutContext.kindKey);
+      const bSelected =
+        b.id === selectedEdgeId ||
+        (!!selectedFanoutContext && b.sources?.[0] === selectedFanoutContext.sourceId && getEdgeKindKey(b) === selectedFanoutContext.kindKey);
+
+      return Number(aSelected) - Number(bSelected);
+    });
+  }, [graph, selectedEdgeId, selectedFanoutContext]);
+
   const portInfoById = useMemo(() => {
     const map = new Map<string, { nodeName: string; portName: string }>();
     graph?.children?.forEach(node => {
@@ -219,6 +283,52 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     });
     return ids;
   }, [graph]);
+
+  const hasEdgeFanOut = (edge: ElkEdge) => {
+    const siblingEdges = edgesBySource.get(edge.sources?.[0]) || [];
+    const uniqueTargets = new Set(siblingEdges.map(e => e.targets?.[0]).filter(Boolean));
+    return uniqueTargets.size > 1;
+  };
+
+  const hasEdgeFanIn = (edge: ElkEdge) => {
+    const siblingEdges = edgesByTarget.get(edge.targets?.[0]) || [];
+    const uniqueSources = new Set(siblingEdges.map(e => e.sources?.[0]).filter(Boolean));
+    return uniqueSources.size > 1;
+  };
+
+  const dedupeJunctions = (junctions: Array<{ x: number; y: number }>) => {
+    const seen = new Set<string>();
+    return junctions.filter((point) => {
+      const key = `${Math.round(point.x * 10) / 10}:${Math.round(point.y * 10) / 10}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
+
+  const collectSectionJunctions = (edge: ElkEdge) => {
+    const hasFanOut = hasEdgeFanOut(edge);
+    const hasFanIn = hasEdgeFanIn(edge);
+    if (!hasFanOut && !hasFanIn) return [];
+
+    const junctions: Array<{ x: number; y: number }> = [];
+    edge.sections?.forEach((section: any) => {
+      const points = [section?.startPoint, ...(section?.bendPoints || []), section?.endPoint]
+        .filter((point: any) => typeof point?.x === 'number' && typeof point?.y === 'number');
+      if (points.length < 3) return;
+
+      if (hasFanOut) {
+        junctions.push({ x: points[1].x, y: points[1].y });
+      }
+
+      if (isRightAlignedLayout && points.length > 3 && (hasFanOut || hasFanIn)) {
+        const targetBranch = points[points.length - 2];
+        junctions.push({ x: targetBranch.x, y: targetBranch.y });
+      }
+    });
+
+    return dedupeJunctions(junctions);
+  };
 
   // Calculate per-edge lateral offset so parallel edges between the same
   // node-pair are visually separated (each net type gets its own lane).
@@ -360,11 +470,11 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
 
   if (!graph) {
     return (
-      <div className="flex items-center justify-center h-full text-slate-300">
+      <div className="flex items-center justify-center h-full bg-[#0b1120] text-slate-400">
         <div className="text-center">
           <svg className="w-16 h-16 mx-auto mb-4 opacity-20" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1" d="M9 13h6m-3-3v6m5 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
-          <p className="font-black text-2xl">No Design Loaded</p>
-          <p className="text-lg">Import a .qsys or .json file to begin visualization</p>
+          <p className="font-black text-2xl text-slate-200">No Design Loaded</p>
+          <p className="text-lg text-slate-500">Import a .qsys or .json file to begin visualization</p>
         </div>
       </div>
     );
@@ -464,7 +574,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
         <polygon
           points={trianglePoints}
           fill={color}
-          stroke="#0f172a"
+          stroke="#020617"
           strokeWidth="1.4"
         />
         <line
@@ -472,7 +582,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           y1={barY1}
           x2={barX2}
           y2={barY2}
-          stroke="#0f172a"
+          stroke="#020617"
           strokeWidth="1.4"
           strokeLinecap="round"
         />
@@ -481,9 +591,9 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           y={ty}
           textAnchor={anchor}
           dominantBaseline="middle"
-          fill="#1e293b"
+          fill="#e2e8f0"
           pointerEvents="none"
-          style={{ fontSize: '13px', fontWeight: '700', fontFamily: 'Inter, sans-serif' }}
+          style={{ fontSize: '13px', fontWeight: '800', fontFamily: 'Inter, sans-serif' }}
         >
           {labelText}
         </text>
@@ -498,13 +608,13 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     const isSelected = selectedNodeId === node.id;
     const nodeKind = String(node.meta?.kind || '');
 
-    let nodeFill = 'gray';
+    let nodeFill = '#1e293b';
     if (node.id === '__external_input__') {
-      nodeFill = '#dbeafe';
+      nodeFill = '#172554';
     } else if (node.id === '__external_output__') {
-      nodeFill = '#ffedd5';
+      nodeFill = '#431407';
     } else if (nodeKind.startsWith('altera_')) {
-      nodeFill = '#dbeafe';
+      nodeFill = '#1e3a8a';
     }
 
     return (
@@ -519,10 +629,10 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           height={node.height}
           rx="12"
           fill={nodeFill}
-          stroke={isSelected ? "#4f46e5" : isDragging ? "#818cf8" : "#cbd5e1"}
+          stroke={isSelected ? "#22d3ee" : isDragging ? "#67e8f9" : "#475569"}
           strokeWidth={isSelected || isDragging ? "4" : "3"}
-          style={isSelected ? { filter: 'drop-shadow(0 0 12px rgba(79, 70, 229, 0.4))' } : {}}
-          className={`transition-all ${isDragging ? 'opacity-90' : 'shadow-md'} ${isEditEnabled ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:stroke-slate-400`}
+          style={isSelected ? { filter: 'drop-shadow(0 0 14px rgba(34, 211, 238, 0.45))' } : {}}
+          className={`transition-all ${isDragging ? 'opacity-90' : 'shadow-md'} ${isEditEnabled ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:stroke-cyan-300`}
         />
         
         {node.labels?.[0] && (
@@ -531,7 +641,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
             y={28}
             textAnchor="middle"
             dominantBaseline="middle"
-            fill="#0f172a"
+            fill="#f8fafc"
             pointerEvents="none"
             style={{ fontSize: '18px', fontWeight: '900', fontFamily: 'Inter, sans-serif' }}
           >
@@ -545,7 +655,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
               y={46}
               textAnchor="middle"
               dominantBaseline="middle"
-              fill="#94a3b8"
+              fill="#cbd5e1"
               pointerEvents="none"
               style={{ fontSize: '12px', fontWeight: '800', textTransform: 'uppercase', letterSpacing: '0.05em' }}
             >
@@ -561,10 +671,10 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
                 x={0}
                 y={i * 21}
                 textAnchor="end"
-                fill="#1e293b"
+                fill="#f8fafc"
                 style={{ fontSize: '14px', fontWeight: '700', fontFamily: 'monospace' }}
               >
-                <tspan fill="#334155">{p.name}:</tspan> {p.value}
+                <tspan fill="#38bdf8">{p.name}:</tspan> {p.value}
               </text>
             ))}
           </g>
@@ -579,10 +689,10 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
             }}
             transform={`translate(${node.width! - 36}, 12)`}
           >
-            <circle r="13" cx="13" cy="13" fill="#fee2e2" className="group-hover/del:fill-red-500 transition-colors" />
+            <circle r="13" cx="13" cy="13" fill="#7f1d1d" className="group-hover/del:fill-red-500 transition-colors" />
             <path 
               d="M8 8L18 18M18 8L8 18" 
-              stroke="#ef4444" 
+              stroke="#fecaca"
               strokeWidth="2" 
               strokeLinecap="round" 
               className="group-hover/del:stroke-white transition-colors"
@@ -621,11 +731,8 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     const netName = rawNetName && rawNetName !== 'undefined' ? rawNetName : `${sourceEndpoint} -> ${targetLabel}`;
     const tooltipText = `Net: ${netName}\nType: ${edgeType}\nSource: ${sourceEndpoint}`;
     
-    // Check if this source has multiple distinct targets (fan-out)
-    const siblingEdges = edgesBySource.get(edge.sources[0]) || [];
-    const uniqueTargets = new Set(siblingEdges.map(e => e.targets[0]));
-    const hasFanOut = uniqueTargets.size > 1;
-    const edgeIndex = siblingEdges.indexOf(edge);
+    const hasFanOut = hasEdgeFanOut(edge);
+    const hasFanIn = hasEdgeFanIn(edge);
     
     // Get channel offset for this edge
     const channelOffset = wireChannels.get(edge.id) || 0;
@@ -679,7 +786,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
       sy = clampY(sy);
       ty = clampY(ty);
 
-      if (hasFanOut && edgeIndex === 0) {
+      if (hasFanOut) {
         junctions.push({ x: sx, y: sy });
       }
 
@@ -764,6 +871,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     let sectionPath = '';
     let hasSectionPath = false;
     let sectionsAreOrthogonal = true;
+    const sectionJunctions: Array<{ x: number; y: number }> = [];
 
     if (hasSections) {
       const sectionPaths: string[] = [];
@@ -789,24 +897,46 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           d += ` L ${points[i].x} ${points[i].y}`;
         }
         sectionPaths.push(d);
+
+        if ((hasFanOut || hasFanIn) && points.length > 2) {
+          if (hasFanOut) {
+            sectionJunctions.push({ x: points[1].x, y: points[1].y });
+          }
+
+          if (isRightAlignedLayout && points.length > 3) {
+            const targetBranch = points[points.length - 2];
+            sectionJunctions.push({ x: targetBranch.x, y: targetBranch.y });
+          }
+        }
       });
       sectionPath = sectionPaths.join(' ');
     }
 
     const renderPathGroup = (path: string, junctions: Array<{ x: number; y: number }> = []) => {
-      const isSelected = selectedEdgeId === edge.id;
+      const isSelectedEdge = selectedEdgeId === edge.id;
+      const isFanoutTreeSegment =
+        !!selectedFanoutContext &&
+        selectedFanoutContext.sourceId === sourcePortId &&
+        selectedFanoutContext.kindKey === getEdgeKindKey(edge);
+      const isAnimatedNetSegment = isSelectedEdge || isFanoutTreeSegment;
+      const isHighlightedNetSegment = isSelectedEdge || isFanoutTreeSegment;
       const flowDash = edge.isVector ? '16 10' : '10 8';
       const flowDuration = edge.isVector ? '0.9s' : '1.25s';
       const showMarkers = !denseEdgeMode;
-      const showAnimatedFlow = isSelected;
+      const showAnimatedFlow = isAnimatedNetSegment;
       const showHitArea = !denseEdgeMode;
-      const showJunctions = !denseEdgeMode;
+      const showIsolationStroke = isRightAlignedLayout && !ultraDenseEdgeMode;
+      const visibleJunctions = dedupeJunctions(junctions);
+      const showJunctions = visibleJunctions.length > 0 && (isRightAlignedLayout || !denseEdgeMode || isAnimatedNetSegment);
       const baseStrokeWidth = ultraDenseEdgeMode
         ? (edge.isVector ? "2.1" : "1.2")
         : denseEdgeMode
           ? (edge.isVector ? "2.6" : "1.6")
           : (edge.isVector ? "3.5" : "2");
-      const baseOpacity = denseEdgeMode ? (isSelected ? 1 : 0.72) : (isSelected ? 1 : 0.55);
+      const isolationStrokeWidth = denseEdgeMode
+        ? (edge.isVector ? "6" : "4")
+        : (edge.isVector ? "8" : "6");
+      const baseOpacity = denseEdgeMode ? (isAnimatedNetSegment ? 1 : 0.72) : (isAnimatedNetSegment ? 1 : 0.55);
 
       return (
         <g key={edge.id}>
@@ -817,9 +947,22 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
                 <path d="M0,0 L14,7 L0,14 Z" fill={edgeColor} />
               </marker>
               <marker id={selectedMarkerId} markerWidth="14" markerHeight="14" refX="12" refY="7" markerUnits="userSpaceOnUse" orient="auto">
-                <path d="M0,0 L14,7 L0,14 Z" fill="#2563eb" />
+                <path d="M0,0 L14,7 L0,14 Z" fill="#22d3ee" />
               </marker>
             </defs>
+          )}
+          {showIsolationStroke && (
+            <path
+              d={path}
+              fill="none"
+              stroke="#0b1120"
+              strokeWidth={isolationStrokeWidth}
+              strokeLinejoin="round"
+              strokeLinecap={denseEdgeMode ? 'butt' : 'round'}
+              shapeRendering={denseEdgeMode ? 'crispEdges' : 'geometricPrecision'}
+              opacity={0.96}
+              pointerEvents="none"
+            />
           )}
           <path
             d={path}
@@ -841,13 +984,13 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
                   }
             }
           />
-          {isSelected && (
+          {isHighlightedNetSegment && (
             <>
               {!denseEdgeMode && (
                 <path
                   d={path}
                   fill="none"
-                  stroke="#ffffff"
+                  stroke="#0f172a"
                   strokeWidth={edge.isVector ? "9" : "7"}
                   strokeLinejoin="round"
                   strokeLinecap="round"
@@ -857,7 +1000,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
               <path
                 d={path}
                 fill="none"
-                stroke="#2563eb"
+                stroke="#22d3ee"
                 strokeWidth={denseEdgeMode ? (edge.isVector ? "4.5" : "3.5") : (edge.isVector ? "6" : "4.5")}
                 markerEnd={showMarkers ? `url(#${selectedMarkerId})` : undefined}
                 strokeLinejoin="round"
@@ -871,7 +1014,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
             <path
               d={path}
               fill="none"
-              stroke="#ffffff"
+              stroke="#f8fafc"
               strokeWidth={edge.isVector ? "2.2" : "1.8"}
               strokeDasharray={flowDash}
               strokeLinecap="round"
@@ -893,13 +1036,16 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
               }}
             />
           )}
-          {showJunctions && junctions.map((j, idx) => (
+          {showJunctions && visibleJunctions.map((j, idx) => (
             <circle
               key={`junction-${idx}`}
               cx={j.x}
               cy={j.y}
               r={edge.isVector ? 5 : 4}
-              fill={edgeColor}
+              fill={isHighlightedNetSegment ? '#22d3ee' : isAnimatedNetSegment ? '#f59e0b' : edgeColor}
+              stroke="#0b1120"
+              strokeWidth={edge.isVector ? 2 : 1.5}
+              pointerEvents="none"
             />
           ))}
         </g>
@@ -907,7 +1053,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     };
 
     if (hasSectionPath && sectionsAreOrthogonal) {
-      return renderPathGroup(sectionPath);
+      return renderPathGroup(sectionPath, sectionJunctions);
     }
 
     if (sourcePos && targetPos) {
@@ -918,10 +1064,45 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
     }
 
     if (hasSectionPath) {
-      return renderPathGroup(sectionPath);
+      return renderPathGroup(sectionPath, sectionJunctions);
     }
 
     return null;
+  };
+
+  const renderEdgeJunctionOverlay = (edge: ElkEdge) => {
+    const junctions = collectSectionJunctions(edge);
+    if (junctions.length === 0) return null;
+
+    const sourcePortId = edge.sources?.[0] || '';
+    const isSelectedEdge = selectedEdgeId === edge.id;
+    const isFanoutTreeSegment =
+      !!selectedFanoutContext &&
+      selectedFanoutContext.sourceId === sourcePortId &&
+      selectedFanoutContext.kindKey === getEdgeKindKey(edge);
+    const isAnimatedNetSegment = isSelectedEdge || isFanoutTreeSegment;
+    const shouldShow = isRightAlignedLayout || !denseEdgeMode || isAnimatedNetSegment;
+    if (!shouldShow) return null;
+
+    const edgeColor = edge.meta?.['edge.color'] || '#475569';
+    const dotFill = isAnimatedNetSegment ? '#22d3ee' : edgeColor;
+    const dotRadius = edge.isVector ? 5 : 4;
+
+    return (
+      <g key={`${edge.id}-junction-overlay`} pointerEvents="none">
+        {junctions.map((j, idx) => (
+          <circle
+            key={`junction-overlay-${idx}`}
+            cx={j.x}
+            cy={j.y}
+            r={dotRadius}
+            fill={dotFill}
+            stroke="#0b1120"
+            strokeWidth={edge.isVector ? 2 : 1.5}
+          />
+        ))}
+      </g>
+    );
   };
 
   const canvasWidth = contentWidth + 2 * padding;
@@ -930,7 +1111,7 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
   return (
     <div
       ref={scrollContainerRef}
-      className="w-full h-full min-w-0 min-h-0 overflow-scroll bg-white"
+      className="w-full h-full min-w-0 min-h-0 overflow-scroll bg-[#0b1120]"
       style={{ contain: 'layout paint size', willChange: 'scroll-position' }}
     >
       <div style={{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, marginLeft: isRightAlignedLayout ? 'auto' : undefined }}>
@@ -962,7 +1143,8 @@ const ElkRenderer: React.FC<ElkRendererProps> = ({
           </style>
           <g className="svg-pan-zoom_viewport" ref={viewportRef}>
             <g transform={`translate(${originX}, ${originY})`}>
-              {graph.edges?.map(renderEdge)}
+              {orderedEdges.map(renderEdge)}
+              {orderedEdges.map(renderEdgeJunctionOverlay)}
               {graph.children?.map(renderNode)}
             </g>
           </g>

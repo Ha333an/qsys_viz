@@ -4,6 +4,7 @@ import { ElkNode, LayoutAlgorithm, LayoutDirection, LayoutOptions } from './type
 import { convertQsysToElk, getKindColor } from './services/qsysConverter';
 import parseHwTclToElk from './services/hwTclParser';
 import ElkRenderer from './components/ElkRenderer';
+import { applyQuartusVerticalLayout } from './services/verticalLayout';
 
 declare const ELK: any;
 
@@ -137,109 +138,6 @@ const buildLayoutGraph = (
 
   applyOptions(g);
   return g;
-};
-
-const applyQuartusVerticalLayout = (graph: ElkNode): ElkNode => {
-  const nodes = graph.children ?? [];
-  const edges = graph.edges ?? [];
-  if (nodes.length === 0) return graph;
-  graph.meta = { ...(graph.meta || {}), 'layout.algorithm': 'vertical_custom' };
-
-  const trackBySource = new Map<string, number>();
-  const sourcePorts = Array.from(new Set(edges.map(edge => edge.sources?.[0]).filter((id): id is string => Boolean(id)))).sort((a, b) => a.localeCompare(b));
-  sourcePorts.forEach((sourcePortId, index) => trackBySource.set(sourcePortId, index));
-
-  const minTrackCount = 6;
-  const trackSpacing = 22;
-  const trackOffset = 72;
-  const leftPadding = 34;
-  const maxTrackIndex = Math.max(minTrackCount - 1, sourcePorts.length - 1);
-  const nodeX = leftPadding + trackOffset + (maxTrackIndex + 2) * trackSpacing;
-  const rowGap = 20;
-  const topPadding = 30;
-
-  let yCursor = topPadding;
-  nodes.forEach(node => {
-    node.x = nodeX;
-    node.y = yCursor;
-    const nodeHeight = node.height || 150;
-    const ports = node.ports || [];
-
-    const centerTop = 68;
-    const centerBottom = Math.max(centerTop, nodeHeight - 20);
-    const step = ports.length > 1 ? (centerBottom - centerTop) / (ports.length - 1) : 0;
-
-    ports.forEach((port, index) => {
-      const ph = port.height || 22;
-      const centerY = ports.length <= 1 ? (centerTop + centerBottom) / 2 : centerTop + index * step;
-      if (!port.properties) port.properties = {};
-      port.properties['org.eclipse.elk.port.side'] = 'WEST';
-      port.x = 0;
-      port.y = Math.max(0, Math.round(centerY - ph / 2));
-    });
-
-    yCursor += nodeHeight + rowGap;
-  });
-
-  const nodeById = new Map<string, ElkNode>();
-  const portNodeByPortId = new Map<string, ElkNode>();
-  const portById = new Map<string, any>();
-  nodes.forEach(node => {
-    nodeById.set(node.id, node);
-    node.ports?.forEach(port => {
-      portNodeByPortId.set(port.id, node);
-      portById.set(port.id, port);
-    });
-  });
-
-  const pushUniquePoint = (points: Array<{ x: number; y: number }>, point: { x: number; y: number }) => {
-    const last = points[points.length - 1];
-    if (!last || last.x !== point.x || last.y !== point.y) {
-      points.push(point);
-    }
-  };
-
-  edges.forEach((edge, index) => {
-    const sourcePortId = edge.sources?.[0];
-    const targetPortId = edge.targets?.[0];
-    if (!sourcePortId || !targetPortId) {
-      edge.sections = undefined;
-      return;
-    }
-
-    const sourceNode = portNodeByPortId.get(sourcePortId);
-    const targetNode = portNodeByPortId.get(targetPortId);
-    const sourcePort = portById.get(sourcePortId);
-    const targetPort = portById.get(targetPortId);
-    if (!sourceNode || !targetNode || !sourcePort || !targetPort) {
-      edge.sections = undefined;
-      return;
-    }
-
-    const sourceX = (sourceNode.x || 0) + (sourcePort.x || 0) + (sourcePort.width || 22) / 2;
-    const sourceY = (sourceNode.y || 0) + (sourcePort.y || 0) + (sourcePort.height || 22) / 2;
-    const targetX = (targetNode.x || 0) + (targetPort.x || 0) + (targetPort.width || 22) / 2;
-    const targetY = (targetNode.y || 0) + (targetPort.y || 0) + (targetPort.height || 22) / 2;
-
-    const trackIndex = trackBySource.get(sourcePortId) ?? index;
-    const trackX = leftPadding + trackOffset + trackIndex * trackSpacing;
-
-    const bendPoints: Array<{ x: number; y: number }> = [];
-    pushUniquePoint(bendPoints, { x: trackX, y: sourceY });
-    pushUniquePoint(bendPoints, { x: trackX, y: targetY });
-
-    edge.sections = [{
-      id: `${edge.id}_section_0`,
-      startPoint: { x: sourceX, y: sourceY },
-      bendPoints,
-      endPoint: { x: targetX, y: targetY },
-    }];
-  });
-
-  const maxRight = nodes.reduce((max, node) => Math.max(max, (node.x || 0) + (node.width || 360)), 0);
-  graph.width = Math.max(maxRight, nodeX + 360);
-  graph.height = Math.max(yCursor + 20, 240);
-  return graph;
 };
 
 const escapeXml = (value: string): string =>
@@ -775,6 +673,43 @@ const App: React.FC = () => {
     if (!selectedEdgeId || !layoutedGraph) return null;
     return layoutedGraph.edges?.find(e => e.id === selectedEdgeId) || null;
   }, [selectedEdgeId, layoutedGraph]);
+
+  const focusedGraph = useMemo(() => {
+    if (!layoutedGraph || !selectedNodeId || selectedEdgeId) return layoutedGraph;
+
+    const selectedNodeExists = layoutedGraph.children?.some(node => node.id === selectedNodeId);
+    if (!selectedNodeExists) return layoutedGraph;
+
+    const visibleNodeIds = new Set<string>([selectedNodeId]);
+    const visibleEdges = (layoutedGraph.edges ?? []).filter(edge => {
+      const sourceNodeId = edge.sources?.[0]?.split('.')[0] || '';
+      const targetNodeId = edge.targets?.[0]?.split('.')[0] || '';
+      const isIncident = sourceNodeId === selectedNodeId || targetNodeId === selectedNodeId;
+      if (isIncident) {
+        if (sourceNodeId) visibleNodeIds.add(sourceNodeId);
+        if (targetNodeId) visibleNodeIds.add(targetNodeId);
+      }
+      return isIncident;
+    });
+
+    const activePortIds = new Set<string>();
+    visibleEdges.forEach(edge => {
+      edge.sources?.forEach(portId => activePortIds.add(portId));
+      edge.targets?.forEach(portId => activePortIds.add(portId));
+    });
+
+    return {
+      ...layoutedGraph,
+      children: (layoutedGraph.children ?? [])
+        .filter(node => visibleNodeIds.has(node.id))
+        .map(node => ({
+          ...node,
+          ports: (node.ports ?? []).filter(port => activePortIds.has(port.id)),
+        })),
+      edges: visibleEdges,
+    };
+  }, [layoutedGraph, selectedNodeId, selectedEdgeId]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!editEnabled) return;
@@ -792,6 +727,27 @@ const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editEnabled, selectedNodeId, handleDeleteNode]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key !== 'Escape') return;
+
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) {
+        return;
+      }
+
+      if (selectedNodeId || selectedEdgeId) {
+        event.preventDefault();
+        setSelectedNodeId(null);
+        setSelectedEdgeId(null);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedNodeId, selectedEdgeId]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat) return;
@@ -822,15 +778,15 @@ const App: React.FC = () => {
   }, [layoutedGraph]);
 
   const renderAddressMapSection = () => (
-    <section className="p-3 bg-white/90 backdrop-blur-lg rounded-xl border border-slate-200 shadow-sm">
+    <section className="p-3 bg-[#111827]/95 backdrop-blur-lg rounded-xl border border-[#334155] shadow-xl shadow-black/30">
       <div className="flex items-center justify-between mb-2">
-        <h4 className="text-[12px] font-black text-slate-700 uppercase tracking-widest">Address Map</h4>
-        <button onClick={() => setAddressMapVisible(false)} className="text-xs font-black text-slate-700 hover:text-slate-900">Close</button>
+        <h4 className="text-[12px] font-black text-slate-200 uppercase tracking-widest">Address Map</h4>
+        <button onClick={() => setAddressMapVisible(false)} className="text-xs font-black text-slate-400 hover:text-white">Close</button>
       </div>
       <button
         onClick={exportAddressMapCsv}
         disabled={addressMap.masters.length === 0 || addressMap.slaves.length === 0}
-        className="text-xs font-black text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed mb-2"
+        className="text-xs font-black text-emerald-100 bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-800/70 px-2.5 py-1 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed mb-2"
       >
         Export CSV
       </button>
@@ -839,18 +795,18 @@ const App: React.FC = () => {
           <table className="w-full text-xs border-collapse">
             <thead>
               <tr>
-                <th className="border border-slate-300 bg-slate-800 text-white p-2 text-left">Slave / Master</th>
+                <th className="border border-[#334155] bg-[#020617] text-slate-100 p-2 text-left">Slave / Master</th>
                 {addressMap.masters.map(master => (
-                  <th key={master} className="border border-slate-300 bg-slate-800 text-white p-2 text-left">{master}</th>
+                  <th key={master} className="border border-[#334155] bg-[#020617] text-slate-100 p-2 text-left">{master}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
               {addressMap.slaves.map(slave => (
-                <tr key={slave} className="odd:bg-white even:bg-slate-100">
-                  <td className="border border-slate-300 p-2 text-slate-700 font-semibold">{slave}</td>
+                <tr key={slave} className="odd:bg-[#0f172a] even:bg-[#1e293b]">
+                  <td className="border border-[#334155] p-2 text-slate-200 font-semibold">{slave}</td>
                   {addressMap.masters.map(master => (
-                    <td key={`${slave}:${master}`} className="border border-slate-300 p-2 text-slate-700">{addressMap.matrix[slave]?.[master] || '-'}</td>
+                    <td key={`${slave}:${master}`} className="border border-[#334155] p-2 text-slate-300">{addressMap.matrix[slave]?.[master] || '-'}</td>
                   ))}
                 </tr>
               ))}
@@ -866,13 +822,13 @@ const App: React.FC = () => {
   const renderSelectionSection = () => {
     if (selectedNode) {
       return (
-        <section className="p-3 bg-white rounded-xl border border-slate-200 shadow-sm">
+        <section className="p-3 bg-[#1e293b] rounded-xl border border-[#334155] shadow-xl shadow-black/20">
           <div className="flex items-center justify-between gap-3 mb-3">
             <div className="min-w-0">
-              <h3 className="text-sm font-black text-slate-800 truncate">{selectedNode.labels?.[0]?.text}</h3>
+              <h3 className="text-sm font-black text-slate-100 truncate">{selectedNode.labels?.[0]?.text}</h3>
               <p className="text-xs text-slate-500 font-bold uppercase truncate">{selectedNode.meta?.kind}</p>
             </div>
-            <button onClick={() => setSelectedNodeId(null)} className="p-1.5 hover:bg-slate-100 rounded-md text-slate-400 shrink-0">
+            <button onClick={() => setSelectedNodeId(null)} className="p-1.5 hover:bg-[#334155] rounded-md text-slate-400 hover:text-white shrink-0">
               <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
             </button>
           </div>
@@ -882,9 +838,9 @@ const App: React.FC = () => {
               <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Parameters</h4>
               <div className="space-y-1.5">
                 {(selectedNode.meta.parameters as any[]).map((p, i) => (
-                  <div key={i} className="flex flex-col gap-1 pb-1.5 border-b border-slate-100">
-                    <span className="text-xs font-bold text-slate-500 truncate">{p.name}</span>
-                    <span className="text-xs font-mono font-semibold text-slate-800 truncate bg-slate-50 p-1.5 rounded leading-tight">{p.value}</span>
+                  <div key={i} className="flex flex-col gap-1 pb-1.5 border-b border-[#334155]">
+                    <span className="text-xs font-bold text-slate-400 truncate">{p.name}</span>
+                    <span className="text-xs font-mono font-semibold text-slate-100 truncate bg-[#0b1120] border border-[#334155] p-1.5 rounded leading-tight">{p.value}</span>
                   </div>
                 ))}
               </div>
@@ -901,45 +857,45 @@ const App: React.FC = () => {
       const dst = resolvePortLabel(selectedEdge.targets[0]);
 
       return (
-        <section className="p-3 bg-white rounded-xl border border-slate-200 shadow-sm">
+        <section className="p-3 bg-[#1e293b] rounded-xl border border-[#334155] shadow-xl shadow-black/20">
           <div className="flex items-center justify-between gap-3 mb-3">
             <div className="min-w-0">
-              <h3 className="text-sm font-black text-slate-800 truncate">Net Details</h3>
+              <h3 className="text-sm font-black text-slate-100 truncate">Net Details</h3>
               <p className="text-xs text-slate-500 font-bold uppercase truncate">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Net'}</p>
             </div>
-            <button onClick={() => setSelectedEdgeId(null)} className="p-1.5 hover:bg-slate-100 rounded-md text-slate-400 shrink-0">
+            <button onClick={() => setSelectedEdgeId(null)} className="p-1.5 hover:bg-[#334155] rounded-md text-slate-400 hover:text-white shrink-0">
               <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
             </button>
           </div>
 
           <div className="space-y-3">
-            <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
+            <section className="p-2 bg-[#0b1120] rounded-lg border border-[#334155]">
               <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Type</h4>
               <div className="flex items-center gap-3">
                 <div className="w-4 h-4 rounded-full shrink-0" style={{ backgroundColor: selectedEdge.meta?.['edge.color'] || '#475569' }}></div>
-                <span className="text-xs font-black text-slate-700 truncate">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Unknown'}</span>
+                <span className="text-xs font-black text-slate-200 truncate">{selectedEdge.meta?.['edge.type'] || selectedEdge.labels?.[0]?.text || 'Unknown'}</span>
               </div>
             </section>
 
-            <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
+            <section className="p-2 bg-[#0b1120] rounded-lg border border-[#334155]">
               <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Endpoints</h4>
               <div className="space-y-3">
                 <div>
                   <div className="text-xs font-bold text-slate-400 uppercase">Source</div>
-                  <div className="text-xs font-black text-slate-700 truncate">{src.nodeName}</div>
-                  <div className="text-xs text-slate-500 truncate">{src.portLabel}</div>
+                  <div className="text-xs font-black text-slate-200 truncate">{src.nodeName}</div>
+                  <div className="text-xs text-slate-400 truncate">{src.portLabel}</div>
                 </div>
                 <div>
                   <div className="text-xs font-bold text-slate-400 uppercase">Destination</div>
-                  <div className="text-xs font-black text-slate-700 truncate">{dst.nodeName}</div>
-                  <div className="text-xs text-slate-500 truncate">{dst.portLabel}</div>
+                  <div className="text-xs font-black text-slate-200 truncate">{dst.nodeName}</div>
+                  <div className="text-xs text-slate-400 truncate">{dst.portLabel}</div>
                 </div>
               </div>
             </section>
 
-            <section className="p-2 bg-slate-50 rounded-lg border border-slate-100">
+            <section className="p-2 bg-[#0b1120] rounded-lg border border-[#334155]">
               <h4 className="text-[12px] font-black text-slate-400 uppercase tracking-widest mb-2">Data Width</h4>
-              <div className="text-xs font-black text-slate-700 truncate">
+              <div className="text-xs font-black text-slate-200 truncate">
                 {selectedEdge.meta?.['data.width'] || selectedEdge.meta?.['width'] || selectedEdge.meta?.['edge.width'] || 'Unknown'}
               </div>
             </section>
@@ -954,10 +910,10 @@ const App: React.FC = () => {
   const hasAddressMap = addressMapVisible && !loading;
 
   return (
-    <div onDragOver={handleDragOver} onDrop={handleDrop} className="flex flex-col h-screen overflow-hidden bg-[radial-gradient(circle_at_top_left,#f0f9ff_0%,#eef2ff_42%,#f8fafc_100%)] font-sans text-slate-800">
-      <header className="no-print sticky top-0 bg-white/75 backdrop-blur-xl border-b border-slate-200/80 px-4 py-2 flex items-center justify-end shadow-sm z-10">
+    <div onDragOver={handleDragOver} onDrop={handleDrop} className="flex flex-col h-screen overflow-hidden bg-[#020617] font-sans text-slate-200">
+      <header className="no-print sticky top-0 bg-[#0f172a]/90 backdrop-blur-xl border-b border-[#334155] px-4 py-2 flex items-center justify-end shadow-lg shadow-black/20 z-10">
         {error && (
-          <div className="mr-auto max-w-[50rem] rounded-xl border border-red-200 bg-red-50/95 px-3 py-2 text-sm font-bold text-red-700 shadow-sm">
+          <div className="mr-auto max-w-[50rem] rounded-xl border border-red-800/70 bg-red-950/80 px-3 py-2 text-sm font-bold text-red-100 shadow-sm">
             {error}
           </div>
         )}
@@ -965,29 +921,29 @@ const App: React.FC = () => {
         <div className="flex items-center gap-2">
           {!isVsCode && (
             <>
-              <label className="flex items-center gap-2 text-sm font-bold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 px-4 py-2 rounded-xl cursor-pointer transition-all active:scale-[0.99] shadow-sm">
+              <label className="flex items-center gap-2 text-sm font-bold text-slate-200 bg-[#1e293b] hover:bg-[#334155] border border-[#334155] px-4 py-2 rounded-xl cursor-pointer transition-all active:scale-[0.99] shadow-sm">
                 Import Qsys
                 <input ref={fileInputRef} type="file" className="hidden" accept=".json,.qsys" onChange={handleFileUpload} />
               </label>
             </>
           )}
-          <button onClick={exportToDrawIo} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-200 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] disabled:opacity-50">
+          <button onClick={exportToDrawIo} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-emerald-100 bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-800/70 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] disabled:opacity-50">
             Export Draw.io
           </button>
-          <button onClick={() => setAddressMapVisible(v => { const next = !v; if (next) setSidebarVisible(false); return next; })} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-sky-900 bg-sky-100 hover:bg-sky-200 border border-sky-200 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] disabled:opacity-50">
+          <button onClick={() => setAddressMapVisible(v => { const next = !v; if (next) setSidebarVisible(false); return next; })} disabled={!layoutedGraph} className="flex items-center gap-2 text-sm font-bold text-sky-100 bg-sky-950/70 hover:bg-sky-900/80 border border-sky-800/70 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] disabled:opacity-50">
             {addressMapVisible ? 'Hide Address Map' : 'Address Map'}
           </button>
           <button
             onClick={() => setEditEnabled(prev => !prev)}
             className={`flex items-center gap-2 text-sm font-bold border px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99] ${
               editEnabled
-                ? 'text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border-emerald-200'
-                : 'text-amber-900 bg-amber-100 hover:bg-amber-200 border-amber-200'
+                ? 'text-emerald-100 bg-emerald-950/70 hover:bg-emerald-900/80 border-emerald-800/70'
+                : 'text-amber-100 bg-amber-950/70 hover:bg-amber-900/80 border-amber-800/70'
             }`}
           >
             {editEnabled ? 'Editing: On' : 'Editing: Off'}
           </button>
-          <button onClick={() => setSidebarVisible(prev => !prev)} className="flex items-center gap-2 text-sm font-bold text-slate-800 bg-white hover:bg-slate-50 border border-slate-200 px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99]">
+          <button onClick={() => setSidebarVisible(prev => !prev)} className="flex items-center gap-2 text-sm font-bold text-slate-200 bg-[#1e293b] hover:bg-[#334155] border border-[#334155] px-4 py-2 rounded-xl shadow-sm transition-all active:scale-[0.99]">
             {sidebarVisible ? 'Hide Sidebar' : 'Show Sidebar'}
           </button>
         </div>
@@ -997,7 +953,7 @@ const App: React.FC = () => {
         {/* Left Sidebar */}
         {!addressMapVisible && (
           <aside 
-            className={`no-print w-96 bg-white/86 backdrop-blur-xl border-r border-slate-200/80 p-4 flex flex-col gap-4 shadow-xl overflow-y-auto absolute left-0 top-0 h-full z-50 transition-transform duration-300 ease-in-out ${sidebarVisible ? 'translate-x-0' : '-translate-x-full'}`}
+            className={`no-print w-96 bg-[#0f172a]/95 backdrop-blur-xl border-r border-[#334155] p-4 flex flex-col gap-4 shadow-2xl shadow-black/40 overflow-y-auto absolute left-0 top-0 h-full z-50 transition-transform duration-300 ease-in-out ${sidebarVisible ? 'translate-x-0' : '-translate-x-full'}`}
           >
           {renderSelectionSection()}
 
@@ -1005,8 +961,8 @@ const App: React.FC = () => {
             <h3 className="text-[13px] font-black text-slate-400 uppercase tracking-widest mb-3">Layout Options</h3>
             <div className="space-y-3">
               <div>
-                <label className="text-sm font-bold text-slate-500 mb-1.5 block">Algorithm</label>
-                <select value={options.algorithm} onChange={(e) => updateOptions({ algorithm: e.target.value as LayoutAlgorithm })} className="w-full bg-white border border-slate-200 rounded-xl p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-cyan-500/50">
+                <label className="text-sm font-bold text-slate-400 mb-1.5 block">Algorithm</label>
+                <select value={options.algorithm} onChange={(e) => updateOptions({ algorithm: e.target.value as LayoutAlgorithm })} className="w-full bg-[#020617] border border-[#334155] text-slate-200 rounded-xl p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-cyan-500/50">
                   <option value="layered">Layered (Standard)</option>
                   <option value="vertical_custom">Vertical (Quartus-Like)</option>
                   <option value="mrtree">Mr. Tree</option>
@@ -1016,8 +972,8 @@ const App: React.FC = () => {
               </div>
 
               <div>
-                <label className="text-sm font-bold text-slate-500 mb-1.5 block">Direction</label>
-                <select value={options.direction} onChange={(e) => updateOptions({ direction: e.target.value as LayoutDirection })} className="w-full bg-white border border-slate-200 rounded-xl p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-cyan-500/50">
+                <label className="text-sm font-bold text-slate-400 mb-1.5 block">Direction</label>
+                <select value={options.direction} onChange={(e) => updateOptions({ direction: e.target.value as LayoutDirection })} className="w-full bg-[#020617] border border-[#334155] text-slate-200 rounded-xl p-2 text-sm font-bold outline-none focus:ring-2 focus:ring-cyan-500/50">
                   <option value="DOWN">Top to Bottom</option>
                   <option value="RIGHT">Left to Right</option>
                   <option value="UP">Bottom to Top</option>
@@ -1028,29 +984,29 @@ const App: React.FC = () => {
                 <button 
                   onClick={triggerReroute}
                   disabled={!originalGraph}
-                  className="w-full py-2 bg-cyan-100 hover:bg-cyan-200 text-cyan-900 text-sm font-black rounded-xl transition-colors flex items-center justify-center gap-2 border border-cyan-200 disabled:opacity-50"
+                  className="w-full py-2 bg-cyan-950/70 hover:bg-cyan-900/80 text-cyan-100 text-sm font-black rounded-xl transition-colors flex items-center justify-center gap-2 border border-cyan-800/70 disabled:opacity-50"
                 >
                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
                 Auto-Reroute Nets
               </button>
 
-              <label className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-50 cursor-pointer border border-transparent hover:border-slate-100 transition-all">
+              <label className="flex items-center gap-3 p-2 rounded-lg hover:bg-[#1e293b] cursor-pointer border border-transparent hover:border-[#334155] transition-all">
                 <input
                   type="checkbox"
                   checked={showParameters}
                   onChange={toggleParameters}
-                  className="w-5 h-5 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500"
+                  className="w-5 h-5 rounded text-cyan-500 bg-[#020617] border-[#475569] focus:ring-cyan-500"
                 />
-                <span className="text-sm font-black text-slate-700 uppercase tracking-tight">Show Parameters</span>
+                <span className="text-sm font-black text-slate-200 uppercase tracking-tight">Show Parameters</span>
               </label>
-              <label className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-50 cursor-pointer border border-transparent hover:border-slate-100 transition-all">
+              <label className="flex items-center gap-3 p-2 rounded-lg hover:bg-[#1e293b] cursor-pointer border border-transparent hover:border-[#334155] transition-all">
                 <input
                   type="checkbox"
                   checked={hideUnconnected}
                   onChange={() => setHideUnconnected(v => !v)}
-                  className="w-5 h-5 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500"
+                  className="w-5 h-5 rounded text-cyan-500 bg-[#020617] border-[#475569] focus:ring-cyan-500"
                 />
-                <span className="text-sm font-black text-slate-700 uppercase tracking-tight">Hide Unconnected Modules</span>
+                <span className="text-sm font-black text-slate-200 uppercase tracking-tight">Hide Unconnected Modules</span>
               </label>
             </div>
           </section>
@@ -1059,15 +1015,15 @@ const App: React.FC = () => {
             <h3 className="text-[13px] font-black text-slate-400 uppercase tracking-widest mb-3">Legend & Filters</h3>
             <div className="space-y-2">
               {visibleKindList.map((label) => (
-                <label key={label} className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-50 cursor-pointer group">
+                <label key={label} className="flex items-center gap-3 p-2 rounded-lg hover:bg-[#1e293b] cursor-pointer group">
                   <input
                     type="checkbox"
                     checked={visibleKinds[label]}
                     onChange={() => toggleVisibility(label)}
-                    className="w-5 h-5 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500"
+                    className="w-5 h-5 rounded text-cyan-500 bg-[#020617] border-[#475569] focus:ring-cyan-500"
                   />
                   <div className="w-4 h-4 rounded-full shrink-0" style={{ backgroundColor: getKindColor(label) }}></div>
-                  <span className={`text-sm font-bold ${visibleKinds[label] ? 'text-slate-700' : 'text-slate-400 line-through'}`}>{label}</span>
+                  <span className={`text-sm font-bold ${visibleKinds[label] ? 'text-slate-200' : 'text-slate-500 line-through'}`}>{label}</span>
                 </label>
               ))}
               {visibleKindList.length === 0 && (
@@ -1077,10 +1033,10 @@ const App: React.FC = () => {
           </section>
 
           {hiddenNodeIds.size > 0 && (
-            <section className="bg-rose-50 p-4 rounded-xl border border-rose-100">
+            <section className="bg-rose-950/40 p-4 rounded-xl border border-rose-800/70">
               <button 
                 onClick={restoreAllNodes}
-                className="w-full py-2 bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold rounded-xl transition-colors"
+                className="w-full py-2 bg-rose-700 hover:bg-rose-600 text-white text-sm font-bold rounded-xl transition-colors"
               >
                 Restore {hiddenNodeIds.size} Hidden Blocks
               </button>
@@ -1093,9 +1049,9 @@ const App: React.FC = () => {
         {/* Main Workspace */}
         <main className="flex-1 min-w-0 min-h-0 relative bg-transparent overflow-hidden flex">
           <div className="flex-1 min-w-0 min-h-0 h-full p-8">
-            <div className="w-full h-full min-w-0 min-h-0 bg-white/90 border border-slate-200/80 rounded-2xl shadow-xl overflow-hidden">
+            <div className="w-full h-full min-w-0 min-h-0 bg-[#0b1120] border border-[#334155] rounded-2xl shadow-2xl shadow-black/40 overflow-hidden">
               <ElkRenderer 
-                graph={layoutedGraph} 
+                graph={focusedGraph}
                 showParameters={showParameters} 
                 selectedNodeId={selectedNodeId}
                 selectedEdgeId={selectedEdgeId}
@@ -1115,7 +1071,7 @@ const App: React.FC = () => {
           </div>
 
           {hasAddressMap && (
-            <section className="no-print absolute inset-0 z-40 bg-white overflow-hidden p-2">
+            <section className="no-print absolute inset-0 z-40 bg-[#020617] overflow-hidden p-2">
               <div className="h-[calc(100vh-1rem)] max-w-[100%] mx-auto">
                 <div className="h-full w-full overflow-auto">
                   {renderAddressMapSection()}
@@ -1128,10 +1084,10 @@ const App: React.FC = () => {
 
 
           {loading && (
-             <div className="absolute inset-0 bg-white/60 backdrop-blur-[2px] flex items-center justify-center z-30">
+             <div className="absolute inset-0 bg-[#020617]/70 backdrop-blur-[2px] flex items-center justify-center z-30">
                 <div className="animate-pulse flex flex-col items-center gap-4">
-                  <div className="w-16 h-16 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
-                  <span className="text-lg font-black text-indigo-700 tracking-tighter uppercase">Rerouting...</span>
+                  <div className="w-16 h-16 border-4 border-cyan-400 border-t-transparent rounded-full animate-spin"></div>
+                  <span className="text-lg font-black text-cyan-200 tracking-tighter uppercase">Rerouting...</span>
                 </div>
              </div>
           )}

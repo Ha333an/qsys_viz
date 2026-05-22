@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.3] - 2026-05-22
+
+### Added
+- Dark theme styling for the toolbar, sidebar, inspector panels, address map, and diagram renderer.
+- Junction dot overlays for vertical-layout fan-out and fan-in nets, including dense diagrams where dots could previously be hidden by later net strokes.
+- Renderer regression test for `test/mint_u2r_qsys.qsys` that generates `test/output/mint_u2r_qsys.renderer-intermediate.json` and verifies Avalon path separation plus `sync_0` / `sync_1` junctions.
+- Module focus mode: selecting a module temporarily shows only directly connected modules and nets until the user clicks the canvas background or presses `Esc`.
+
+### Changed
+- Extracted the Quartus-like vertical layout into a shared service used by both the app and renderer test.
+- Improved vertical-layout track ordering and net isolation strokes so crossings do not look like electrical joins.
+- Selected fan-out net rendering is layered above other nets so animated flow remains visible at crossings.
+
+### Fixed
+- Fixed misleading Avalon animation grouping where separate memory-mapped slave paths such as `avs_ctrl` and `avs_bulk` could animate together.
+- Fixed missing fan-in junction indicators for targets driven by multiple masters.
+
 ## [1.2.0] - 2026-05-21
 
 ### Added
